@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-verify:
+    name: Test, Universal Build & Privacy Gate (macOS 15)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode & Swift toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Run SwiftPM unit tests (warnings as errors)
+        run: |
+          swift test -Xswiftc -warnings-as-errors
+
+      - name: Build Universal macOS App Bundle (arm64 + x86_64)
+        run: |
+          bash ./scripts/build_app.sh --universal
+
+      - name: Verify Universal architectures, deployment target, signature & zero /Users/ leak
+        run: |
+          BIN_PATH="dist/WheelGlide.app/Contents/MacOS/WheelGlide"
+          PLIST_PATH="dist/WheelGlide.app/Contents/Info.plist"
+
+          ARCHS="$(lipo -archs "${BIN_PATH}")"
+          echo "Detected Mach-O architectures: ${ARCHS}"
+          [[ "${ARCHS}" == *"arm64"* ]] || { echo "Missing arm64 slice!" >&2; exit 1; }
+          [[ "${ARCHS}" == *"x86_64"* ]] || { echo "Missing x86_64 slice!" >&2; exit 1; }
+
+          vtool -show-build "${BIN_PATH}"
+          vtool -show-build "${BIN_PATH}" | grep -q "minos 14.0" || { echo "Expected minos 14.0!" >&2; exit 1; }
+
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${PLIST_PATH}")"
+          [[ "${BUNDLE_ID}" == "io.github.wheelglide.app" ]] || { echo "Unexpected CFBundleIdentifier: ${BUNDLE_ID}" >&2; exit 1; }
+
+          plutil -lint "${PLIST_PATH}"
+          codesign --verify --strict --verbose=2 "dist/WheelGlide.app"
+
+          if LC_ALL=C grep -rn -a -q "/Users/" "dist/WheelGlide.app"; then
+            echo "ERROR: Private /Users/ path leaked into packaged app bundle!" >&2
+            exit 1
+          fi
+          echo "Zero /Users/ path leak verified across Mach-O and bundle resources."
+
+      - name: Package .zip release archive & SHA256 checksum
+        run: |
+          ARCHIVE_NAME="WheelGlide-universal-macos.zip"
+          ditto -c -k --sequesterRsrc --keepParent "dist/WheelGlide.app" "dist/${ARCHIVE_NAME}"
+          (
+            cd dist
+            shasum -a 256 "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256"
+            shasum -a 256 -c "${ARCHIVE_NAME}.sha256"
+            cat "${ARCHIVE_NAME}.sha256"
+          )
+
+      - name: Upload Universal App Archive & Checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: WheelGlide-universal-macos
+          path: |
+            dist/WheelGlide-universal-macos.zip
+            dist/WheelGlide-universal-macos.zip.sha256
+          if-no-files-found: error

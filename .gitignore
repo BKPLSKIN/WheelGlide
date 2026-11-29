@@ -1,0 +1,28 @@
+# Swift Package Manager & Build Artifacts
+.build/
+dist/
+*.app/
+.swiftpm/
+
+# Xcode & IDE
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+DerivedData/
+*.moved-aside
+*.pbxuser
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+
+# Debug Symbols & Release Archives
+*.dSYM/
+*.dSYM.zip
+*.zip
+*.sha256
+
+# macOS System Metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*

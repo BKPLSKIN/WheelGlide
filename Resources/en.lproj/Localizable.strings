@@ -1,0 +1,175 @@
+/* Application Identity & CLI */
+"app.display_name" = "WheelGlide";
+"cli.json_error" = "Error: Failed to serialize diagnostics report to JSON.\n";
+"cli.unknown_flags" = "Unknown command-line option(s): %@\nRun with --help to see supported options.\n";
+"cli.help_text" = "WheelGlide — Native macOS Mouse Wheel Smoothing & Independent Inversion\n\nUsage:\n  %@ [options]\n\nOptions:\n  (no arguments)           Launch menu bar resident app (no Dock icon; opens Settings if already running)\n  --open-settings          Launch menu bar app and immediately open Preferences & Live Monitor\n  --prompt-accessibility   Launch or notify resident instance to request Accessibility permission\n  --diagnose               Print hardware, installation, login item, permission & scroll config report (redacted by default)\n  --status                 Alias for --diagnose\n  --json                   Print structured diagnostics report as formatted JSON (redacted by default)\n  --full                   Include unredacted file paths and instance identifiers with --diagnose / --status / --json\n  --help, -h               Show this help message and exit";
+
+/* Scroll Modes & Speed Presets */
+"mode.linear.title" = "Crisp Steps";
+"mode.linear.subtitle" = "Instant discrete steps scaled smoothly by wheel velocity, with zero coasting tail";
+"mode.smooth_regular.title" = "Smooth";
+"mode.smooth_regular.subtitle" = "Responsive viscous exponential decay (τ=45ms) with a crisp, snappy stop";
+"mode.smooth_high.title" = "Damped Inertia";
+"mode.smooth_high.subtitle" = "Fluid damped inertia curve (τ=85ms) with momentum blending and instant reverse stop";
+"mode.recommended_badge" = "Recommended";
+
+"speed.low" = "Low";
+"speed.medium" = "Medium";
+"speed.high" = "High";
+
+/* Launch at Login Summaries */
+"launch.summary.enabled_running" = "Enabled (Managed by LaunchAgent, PID %d)";
+"launch.summary.enabled_loaded" = "Enabled (LaunchAgent registered)";
+"launch.summary.enabled_next_login" = "Enabled (Starts automatically at next login)";
+"launch.summary.disabled_session_active" = "Disabled (Current session stays active; won't launch at next login)";
+"launch.summary.disabled_launchd" = "Disabled in launchd";
+"launch.summary.off" = "Off";
+
+/* Status Bar Menu */
+"menubar.a11y.active" = "WheelGlide: Active";
+"menubar.a11y.recovering" = "WheelGlide: Reconnecting";
+"menubar.a11y.warning" = "WheelGlide: Accessibility Permission Needed";
+"menubar.a11y.paused" = "WheelGlide: Paused";
+
+"menubar.tooltip.active" = "WheelGlide: Active (%@)";
+"menubar.tooltip.recovering" = "WheelGlide: Accessibility granted, restoring event tap";
+"menubar.tooltip.warning" = "WheelGlide: Waiting for Accessibility permission";
+"menubar.tooltip.paused" = "WheelGlide: Paused";
+
+"menubar.toggle.enabled" = "WheelGlide Enabled";
+"menubar.toggle.paused" = "WheelGlide Paused (Click to Enable)";
+"menubar.translocated" = "⚠️ Running from Temporary Path — Move to /Applications…";
+"menubar.conflict_detected" = "⚠️ Conflicting Scroll Tool Active (%@)…";
+
+"menubar.perm.trusted_active" = "Accessibility Granted · Event Tap Active";
+"menubar.perm.trusted_standby" = "Accessibility Granted · Engine Standby / Reconnecting";
+"menubar.perm.untrusted_prompt" = "⚠️ Accessibility Not Granted — Request Permission…";
+"menubar.perm.open_settings" = "Open System Accessibility Settings…";
+"menubar.perm.recheck" = "Recheck Permission Now";
+"menubar.perm.troubleshoot" = "Still Untrusted? Open Troubleshooting Guide…";
+
+"menubar.mouse.none" = "External Mouse: None Detected (Trackpad Passed Through)";
+"menubar.mouse.item" = "External Mouse: %@";
+"menubar.section.mode" = "Scroll Mode";
+"menubar.invert" = "Invert External Mouse Wheel (Keep Trackpad Natural)";
+"menubar.exclude.resume_in" = "Resume WheelGlide in “%@”";
+"menubar.exclude.exclude_app" = "Exclude Current App “%@”";
+"menubar.exclude.none" = "Exclude Current App (No Active External App)";
+"menubar.launch.toggle" = "Launch at Login";
+"menubar.launch.status" = "Login Item: %@";
+"menubar.open_preferences" = "Preferences & Live Monitor…";
+"menubar.quit" = "Quit WheelGlide";
+
+/* Settings Window */
+"window.title" = "WheelGlide — Preferences & Live Monitor";
+"window.subtitle" = "Native macOS Mouse Wheel Smoothing & Independent Inversion";
+
+/* Main Status Card */
+"settings.master.toggle" = "Enable";
+"settings.status.paused" = "Paused";
+"settings.status.untrusted" = "Permission Needed";
+"settings.status.active" = "Active";
+"settings.status.recovering" = "Reconnecting";
+"settings.status.desc_paused" = "Engine paused; event tap and frame timer are stopped";
+"settings.status.desc_untrusted" = "Grant Accessibility permission below to enable external mouse scroll processing";
+"settings.status.desc_active" = "Target up to %dHz · Active mode: %@";
+
+/* AppTranslocation Warning */
+"settings.translocation.title" = "Running from Gatekeeper Randomized Path (AppTranslocation)";
+"settings.translocation.body" = "macOS mounted this downloaded app in a temporary read-only folder. Accessibility permissions and Launch at Login will break after restart. Please quit WheelGlide, move WheelGlide.app into /Applications, and relaunch.";
+"settings.translocation.open_apps" = "Open /Applications in Finder";
+
+/* Conflict Banner */
+"settings.conflict.title" = "Coexistence Notice: Overlapping Scroll Utility Detected";
+"settings.conflict.subtitle" = "Running multiple scroll interceptors simultaneously can cause double direction inversion, jerky acceleration, or bypassed discrete ticks.";
+"settings.conflict.recheck" = "Recheck";
+"conflict.hint.optionsplus" = "Turn off “Smooth Scrolling” in Logi Options+; otherwise its continuous scroll events bypass independent wheel inversion and damping.";
+"conflict.hint.linearmouse" = "Disable overlapping scroll smoothing or direction inversion for the same mouse in LinearMouse to avoid double processing.";
+"conflict.hint.mos" = "Pause smooth scrolling or reverse scroll in Mos so two event taps do not interpolate the same wheel ticks.";
+"conflict.hint.scrollreverser" = "Disable mouse reversal in Scroll Reverser; otherwise double inversion will cancel out.";
+"conflict.hint.other_interceptor" = "Another scroll/button interceptor is running. Disable overlapping wheel smoothing and side-button mappings to prevent duplicate actions.";
+
+/* Launch at Login Card */
+"settings.launch.title" = "Launch at Login";
+"settings.launch.enabled" = "On";
+"settings.launch.disabled" = "Off";
+
+/* Accessibility Banner & Troubleshooting */
+"settings.perm.banner_title" = "macOS Accessibility Permission Required";
+"settings.perm.banner_body" = "Intercepting discrete external mouse wheel ticks and synthesizing high-refresh smooth scroll phases requires Accessibility access. Built-in trackpad gestures are always passed through untouched.";
+"settings.perm.prompt_button" = "Prompt System Authorization";
+"settings.perm.open_system_button" = "Open System Settings → Accessibility";
+"settings.perm.recheck_button" = "Recheck Now";
+"settings.perm.troubleshoot_disclosure" = "Troubleshooting: Already enabled the toggle but still showing untrusted?";
+"settings.perm.troubleshoot_card_title" = "Permission & Upgrade Troubleshooting";
+"settings.perm.troubleshoot_body" = "After rebuilding locally with an ad-hoc signature or switching signing certificates, macOS tccd may retain a stale code hash for this app. The action below runs tccutil for %@ ONLY — it clears only this app's stale Accessibility entry without affecting any other apps on your Mac, then prompts again.";
+"settings.perm.reset_this_app_button" = "Reset Accessibility Entry for This App Only (%@)";
+
+/* Connected Hardware */
+"settings.devices.title" = "Connected External Mice";
+"settings.devices.refresh" = "Refresh";
+"settings.devices.empty" = "No external USB / Bluetooth mouse detected. Built-in trackpad retains native macOS natural scrolling and gestures.";
+"settings.devices.external_transport" = "External";
+"settings.devices.buttons_fmt" = "%d Buttons";
+"settings.devices.polling_fmt" = "%d Hz Polling";
+
+/* Direction & Feel Section */
+"settings.feel.section_title" = "Scroll Direction & Physics";
+"settings.feel.invert_title" = "Invert External Mouse Scroll Direction";
+"settings.feel.invert_subtitle" = "Pull wheel down = scroll page down; built-in trackpad & Magic Mouse natural scrolling stay untouched";
+"settings.feel.mode_heading" = "Smooth Scroll Mode";
+"settings.feel.speed_preset" = "Base Speed Preset";
+"settings.feel.step_multiplier" = "Step Size Multiplier";
+"settings.feel.reset_defaults" = "Reset Feel";
+"settings.feel.advanced_heading" = "Fine-Tuning";
+"settings.feel.precise_title" = "Precise Low-Speed Ticks";
+"settings.feel.precise_subtitle" = "Reduces displacement on single slow wheel notches for line-by-line code and text positioning";
+"settings.feel.flywheel_title" = "Rapid-Spin Momentum Boost";
+"settings.feel.flywheel_subtitle" = "Applies bounded momentum gain on fast consecutive spins (up to 3.0x, capped at 2.5× viewport; keep off for free-spinning wheels)";
+"settings.feel.reverse_stop_title" = "Instant Stop on Reverse Notch";
+"settings.feel.reverse_stop_subtitle" = "Halts coasting inertia immediately on a single opposite notch and seals app-level momentum";
+
+/* Modifiers & Side Buttons */
+"settings.modifiers.section_title" = "Modifier Keys & Mouse Side Buttons";
+"settings.modifiers.shift_title" = "Shift + Wheel: Horizontal Scroll";
+"settings.modifiers.shift_subtitle" = "Hold Shift while scrolling vertically to pan horizontally across wide tables and timelines";
+"settings.modifiers.option_title" = "Option + Wheel: Pixel-Level Fine Scroll";
+"settings.modifiers.option_subtitle" = "Hold Option while scrolling for ultra-fine pixel-step adjustments";
+"settings.modifiers.control_title" = "Control + Wheel: Half-Page Fast Scroll";
+"settings.modifiers.control_subtitle" = "Hold Control while scrolling to jump rapidly across long documents based on display height";
+"settings.modifiers.command_title" = "Command + Wheel: App Zoom (⌘+ / ⌘-)";
+"settings.modifiers.command_subtitle" = "Hold Command while scrolling vertically to send standard zoom shortcuts";
+"settings.modifiers.side_title" = "Mouse Side Buttons (Button 4/5): Back / Forward";
+"settings.modifiers.side_subtitle" = "Maps ⌘[/⌘] in Finder/Safari/Preview, ⌥⌘[/⌥⌘] in Notes/Freeform, and ⌃⌘←/⌃⌘→ in Xcode; passes through elsewhere";
+
+/* App Exclusion */
+"settings.exclude.section_title" = "Per-App Exclusion (Pass-Through)";
+"settings.exclude.description" = "Excluded apps bypass wheel smoothing, direction inversion, and side-button mapping completely (ideal for 3D CAD or games).";
+"settings.exclude.already_excluded_fmt" = "Excluded “%@”";
+"settings.exclude.exclude_recent_fmt" = "Exclude Previous App (%@)";
+"settings.exclude.exclude_recent_empty" = "Exclude Previous Frontmost App";
+"settings.exclude.choose_app" = "Choose App (.app)…";
+"settings.exclude.none" = "No excluded apps; scroll processing is active across all applications.";
+"settings.exclude.remove" = "Remove";
+"settings.exclude.panel_title" = "Choose Application(s) to Exclude";
+"settings.exclude.panel_message" = "Selected apps will receive unmodified macOS wheel and side-button events";
+"settings.exclude.panel_prompt" = "Exclude";
+
+/* Live Telemetry */
+"telemetry.title" = "Live Scroll Event Monitor";
+"telemetry.clear" = "Clear";
+"telemetry.subtitle" = "Rate-limited sampling only while this window is visible; sleeps automatically when closed or occluded.";
+"telemetry.counter.intercepted" = "External Mouse · Processed";
+"telemetry.counter.passthrough" = "Trackpad / Excluded · Native";
+"telemetry.empty.title" = "Waiting for mouse wheel or trackpad events…";
+"telemetry.empty.subtitle" = "Roll your external mouse wheel or swipe with two fingers on the trackpad\nto compare processed pixel deltas against native pass-through.";
+"telemetry.badge.continuous" = "Trackpad / Continuous · Native";
+"telemetry.badge.excluded" = "Excluded App · Bypassed";
+"telemetry.badge.processed" = "External Mouse · Processed";
+"telemetry.delta.continuous_x" = "X: %@pt -> Native";
+"telemetry.delta.continuous_y" = "Y: %@pt -> Native";
+"telemetry.delta.excluded_x" = "H-raw %@ -> Bypassed";
+"telemetry.delta.excluded_xy" = "raw (%@, %@) -> Bypassed";
+"telemetry.delta.excluded_y" = "raw %@ -> Bypassed";
+"telemetry.delta.processed_x" = "H-raw %@ -> %@";
+"telemetry.delta.processed_y" = "raw %@ -> %@";
