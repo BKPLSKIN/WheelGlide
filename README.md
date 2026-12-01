@@ -68,6 +68,7 @@ Anyone cloning the repository can build a ready-to-run bundle out of the box wit
 
 **Advanced Packaging & Runtime Environment Variables**:
 - `SIGN_MODE=adhoc|development|distribution` (default: `adhoc`)
+- `WHEELGLIDE_VERSION=1.0.0` (override `CFBundleShortVersionString`)
 - `WHEELGLIDE_BUNDLE_ID=io.github.wheelglide.app` (override if signing with your own provisioning namespace)
 - `WHEELGLIDE_SCRATCH_PATH=/path/to/scratch` (custom SwiftPM build directory)
 - `WHEELGLIDE_LANG=en|zh-Hans` (explicit runtime UI/CLI locale override)
@@ -135,7 +136,7 @@ You can embed the pure scroll kinematics & state machine library directly in you
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/BKPLSKIN/WheelGlide.git", from: "1.3.0")
+    .package(url: "https://github.com/BKPLSKIN/WheelGlide.git", from: "1.0.0")
 ],
 targets: [
     .target(

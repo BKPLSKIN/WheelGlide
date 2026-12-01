@@ -68,6 +68,7 @@ swift test -Xswiftc -warnings-as-errors
 
 **可选打包与运行环境变量**：
 - `SIGN_MODE=adhoc|development|distribution`（默认 `adhoc`）
+- `WHEELGLIDE_VERSION=1.0.0`（覆盖应用包版本号 `CFBundleShortVersionString`）
 - `WHEELGLIDE_BUNDLE_ID=io.github.wheelglide.app`（可按需指定自有反向域名标识）
 - `WHEELGLIDE_SCRATCH_PATH=/path/to/scratch`（自定义 SwiftPM 编译缓存目录）
 - `WHEELGLIDE_LANG=zh-Hans|en`（显式覆盖运行时界面与 CLI 语言）
@@ -135,7 +136,7 @@ swift test -Xswiftc -warnings-as-errors
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/BKPLSKIN/WheelGlide.git", from: "1.3.0")
+    .package(url: "https://github.com/BKPLSKIN/WheelGlide.git", from: "1.0.0")
 ],
 targets: [
     .target(

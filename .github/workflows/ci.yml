@@ -3,37 +3,69 @@ name: CI
 on:
   push:
     branches: [main, master]
+    tags: ['v*']
   pull_request:
     branches: [main, master]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
   build-and-verify:
     name: Test, Universal Build & Privacy Gate (macOS 15)
-    runs-on: macos-15
+    runs-on: macos-15-intel
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Show Xcode & Swift toolchain versions
+      - name: Ensure Xcode 16+ & Swift 6+ toolchain
         run: |
+          if ! swift --version | grep -qE "Swift version 6\."; then
+            LATEST_XCODE16="$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [[ -n "${LATEST_XCODE16}" ]]; then
+              echo "Selecting ${LATEST_XCODE16}..."
+              sudo xcode-select -s "${LATEST_XCODE16}/Contents/Developer"
+            fi
+          fi
           xcodebuild -version
           swift --version
+
+      - name: Resolve version & archive metadata
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            ARCHIVE_NAME="WheelGlide-v${VERSION}-universal-macos.zip"
+            ARTIFACT_NAME="WheelGlide-v${VERSION}-universal-macos"
+          else
+            VERSION="1.0.0"
+            ARCHIVE_NAME="WheelGlide-universal-macos.zip"
+            ARTIFACT_NAME="WheelGlide-universal-macos"
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "archive_name=${ARCHIVE_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "artifact_name=${ARTIFACT_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved VERSION=${VERSION}, ARCHIVE_NAME=${ARCHIVE_NAME}"
 
       - name: Run SwiftPM unit tests (warnings as errors)
         run: |
           swift test -Xswiftc -warnings-as-errors
 
       - name: Build Universal macOS App Bundle (arm64 + x86_64)
+        env:
+          WHEELGLIDE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           bash ./scripts/build_app.sh --universal
 
-      - name: Verify Universal architectures, deployment target, signature & zero /Users/ leak
+      - name: Verify Universal architectures, version, deployment target, signature & zero /Users/ leak
+        env:
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           BIN_PATH="dist/WheelGlide.app/Contents/MacOS/WheelGlide"
           PLIST_PATH="dist/WheelGlide.app/Contents/Info.plist"
@@ -49,6 +81,10 @@ jobs:
           BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${PLIST_PATH}")"
           [[ "${BUNDLE_ID}" == "io.github.wheelglide.app" ]] || { echo "Unexpected CFBundleIdentifier: ${BUNDLE_ID}" >&2; exit 1; }
 
+          SHORT_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${PLIST_PATH}")"
+          echo "Detected CFBundleShortVersionString: ${SHORT_VERSION}"
+          [[ "${SHORT_VERSION}" == "${EXPECTED_VERSION}" ]] || { echo "Unexpected CFBundleShortVersionString: ${SHORT_VERSION} (expected ${EXPECTED_VERSION})" >&2; exit 1; }
+
           plutil -lint "${PLIST_PATH}"
           codesign --verify --strict --verbose=2 "dist/WheelGlide.app"
 
@@ -59,8 +95,9 @@ jobs:
           echo "Zero /Users/ path leak verified across Mach-O and bundle resources."
 
       - name: Package .zip release archive & SHA256 checksum
+        env:
+          ARCHIVE_NAME: ${{ steps.meta.outputs.archive_name }}
         run: |
-          ARCHIVE_NAME="WheelGlide-universal-macos.zip"
           ditto -c -k --sequesterRsrc --keepParent "dist/WheelGlide.app" "dist/${ARCHIVE_NAME}"
           (
             cd dist
@@ -72,8 +109,80 @@ jobs:
       - name: Upload Universal App Archive & Checksum
         uses: actions/upload-artifact@v4
         with:
-          name: WheelGlide-universal-macos
+          name: ${{ steps.meta.outputs.artifact_name }}
           path: |
-            dist/WheelGlide-universal-macos.zip
-            dist/WheelGlide-universal-macos.zip.sha256
+            dist/${{ steps.meta.outputs.archive_name }}
+            dist/${{ steps.meta.outputs.archive_name }}.sha256
           if-no-files-found: error
+
+      - name: Publish GitHub Release on version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          ARCHIVE_NAME: ${{ steps.meta.outputs.archive_name }}
+        run: |
+          SHA256_LINE="$(cat "dist/${ARCHIVE_NAME}.sha256")"
+          cat > dist/RELEASE_NOTES.md <<EOF
+          ## WheelGlide ${TAG_NAME} — Universal macOS Release (arm64 + x86_64)
+
+          Requires **macOS 14.0 Sonoma** or later (Apple Silicon & Intel).
+
+          ### SHA256 Checksum / 完整性校验
+          \`\`\`text
+          ${SHA256_LINE}
+          \`\`\`
+          \`\`\`bash
+          shasum -a 256 -c ${ARCHIVE_NAME}.sha256
+          \`\`\`
+
+          ---
+
+          ### First Launch & Gatekeeper Guide (English)
+          Community builds are ad-hoc signed without a paid Apple Notary ticket:
+          1. Unzip \`${ARCHIVE_NAME}\` and move **\`WheelGlide.app\`** into **\`/Applications\`** before launching (prevents macOS AppTranslocation from breaking Accessibility permissions across restarts).
+          2. Clear the quarantine attribute in Terminal and launch:
+             \`\`\`bash
+             xattr -dr com.apple.quarantine /Applications/WheelGlide.app
+             open -a /Applications/WheelGlide.app
+             \`\`\`
+             *(Alternatively on macOS 15+, attempt to open once, then go to **System Settings → Privacy & Security → Open Anyway**.)*
+          3. Grant **Accessibility** permission under **System Settings → Privacy & Security → Accessibility**.
+
+          ### 首次安装与打开指引（简体中文）
+          开源社区构建包采用本地无证书签名（未附带付费 Apple Notary 公证票据）：
+          1. 解压 \`${ARCHIVE_NAME}\`，**请先将 \`WheelGlide.app\` 拖入 \`/Applications\`（应用程序）目录**后再启动（避免直接在下载目录运行触发 AppTranslocation 导致辅助功能授权失效）。
+          2. 在终端移除下载隔离属性并启动：
+             \`\`\`bash
+             xattr -dr com.apple.quarantine /Applications/WheelGlide.app
+             open -a /Applications/WheelGlide.app
+             \`\`\`
+             *（或在首次尝试打开被拦截后，前往 **「系统设置 → 隐私与安全性」** 底部点击 **「仍要打开」**。）*
+          3. 在 **「系统设置 → 隐私与安全性 → 辅助功能」** 中勾选开启 \`WheelGlide\` 即可立即生效。
+          EOF
+
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" \
+              "dist/${ARCHIVE_NAME}" \
+              "dist/${ARCHIVE_NAME}.sha256" \
+              --clobber
+            gh release edit "${TAG_NAME}" \
+              --title "WheelGlide ${TAG_NAME}" \
+              --notes-file dist/RELEASE_NOTES.md
+          elif [[ "${VERSION}" == *-* ]]; then
+            gh release create "${TAG_NAME}" \
+              "dist/${ARCHIVE_NAME}" \
+              "dist/${ARCHIVE_NAME}.sha256" \
+              --title "WheelGlide ${TAG_NAME}" \
+              --notes-file dist/RELEASE_NOTES.md \
+              --generate-notes \
+              --prerelease
+          else
+            gh release create "${TAG_NAME}" \
+              "dist/${ARCHIVE_NAME}" \
+              "dist/${ARCHIVE_NAME}.sha256" \
+              --title "WheelGlide ${TAG_NAME}" \
+              --notes-file dist/RELEASE_NOTES.md \
+              --generate-notes
+          fi
