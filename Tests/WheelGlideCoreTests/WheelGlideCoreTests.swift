@@ -252,7 +252,9 @@ struct WheelGlideCoreTests {
         #expect(rMagic.classification == .ownSynthetic)
         #expect(rMagic.shouldSwallowOriginal == false)
 
-        // 3) 双轴离散轨迹球/斜滚事件（isContinuous == 0, Axis1 = +10, Axis2 = -10）：必须拦截并双轴同步平滑反转！
+        // 3) 双轴离散轨迹球/斜滚事件（isContinuous == 0, Axis1 = +10, Axis2 = -10）：
+        // v1.1 默认 invertHorizontalScroll == false，故 Y 反转（-36）而真实 Axis2 保持原极性（-36）；
+        // 显式开启 invertHorizontalScroll == true 时双轴同步反转（Y=-36, X=+36）！
         var diagSM = ScrollEngineStateMachine()
         let diagonalDiscrete = RawScrollEventInput(
             isContinuous: 0,
@@ -265,7 +267,7 @@ struct WheelGlideCoreTests {
         let diagOut = diagSM.handleScrollEvent(diagonalDiscrete, config: config, frontmostBundleID: "com.apple.Safari")
         #expect(diagOut.shouldSwallowOriginal == true)
         #expect(diagOut.scheduledTargetPixelsY == -36)
-        #expect(diagOut.scheduledTargetPixelsX == 36)
+        #expect(diagOut.scheduledTargetPixelsX == -36)
 
         var allDiagPackets = diagOut.immediateOutputs
         var t = 2.0
@@ -284,7 +286,18 @@ struct WheelGlideCoreTests {
             }
         }
         #expect(sumY == -36)
-        #expect(sumX == 36)
+        #expect(sumX == -36)
+
+        let bothInvertedCfg = WheelGlideConfig(
+            invertMouseScroll: true,
+            mode: .smoothHigh,
+            speedPreset: .medium,
+            invertHorizontalScroll: true
+        )
+        var bothInvertedSM = ScrollEngineStateMachine()
+        let bothOut = bothInvertedSM.handleScrollEvent(diagonalDiscrete, config: bothInvertedCfg, frontmostBundleID: "com.apple.Safari")
+        #expect(bothOut.scheduledTargetPixelsY == -36)
+        #expect(bothOut.scheduledTargetPixelsX == 36)
 
         // 4) point == 0 但 line != 0 的离散包
         let linearConfig = WheelGlideConfig(invertMouseScroll: true, mode: .linear, speedPreset: .medium)

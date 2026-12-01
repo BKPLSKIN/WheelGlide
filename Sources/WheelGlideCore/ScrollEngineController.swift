@@ -17,7 +17,7 @@ public final class ScrollEngineController: ObservableObject {
             }
             guard config != oldValue else { return }
             ConfigPersistence.save(config, to: configURL)
-            runtime?.updateConfig(config)
+            reconcileActiveDeviceProfileAndPushToRuntime()
             if config.isEnabled && !oldValue.isEnabled {
                 wantsActiveService = true
             }
@@ -32,6 +32,11 @@ public final class ScrollEngineController: ObservableObject {
     @Published public private(set) var recentSamples: [ScrollTelemetrySample] = []
     @Published public private(set) var launchAtLoginStatus: LaunchAgentStatus
     @Published public private(set) var launchAtLoginError: String?
+
+    @Published public private(set) var activeDeviceKey: String?
+    @Published public private(set) var isMultiMouseAmbiguous: Bool = false
+    @Published public private(set) var isRecordingTrace: Bool = false
+    @Published public private(set) var lastRecordedTraceJSON: String?
 
     @Published public var isTelemetryEnabled: Bool = false {
         didSet {
@@ -64,6 +69,7 @@ public final class ScrollEngineController: ObservableObject {
     private var wakeRecoveryWorkItem: DispatchWorkItem?
     private var consecutiveTapFailures: Int = 0
     private var activeTelemetryGeneration: UInt64 = 1
+    private var activeTraceGeneration: UInt64 = 0
     private var wantsActiveService: Bool = false
     private var isSleepingOrInactiveSession: Bool = false
 
@@ -78,9 +84,17 @@ public final class ScrollEngineController: ObservableObject {
         self.launchAgentManager = resolvedLaunchManager
 
         let loadedConfig = ConfigPersistence.load(from: resolvedURL, backupCorrupted: autoStart)
+        let detectedMice = HIDDeviceDetector.connectedExternalMice()
+        let initialResolution = ActiveDeviceResolver.resolve(
+            config: loadedConfig,
+            connectedMice: detectedMice
+        )
+
         self.config = loadedConfig
         self.isAccessibilityTrusted = SystemEnvironmentSupport.isAccessibilityTrusted(prompt: false)
-        self.connectedMice = HIDDeviceDetector.connectedExternalMice()
+        self.connectedMice = detectedMice
+        self.activeDeviceKey = initialResolution.activeDeviceKey
+        self.isMultiMouseAmbiguous = initialResolution.isMultiMouseAmbiguous
         self.conflictingApps = ConflictDetector.detectRunningConflicts()
         self.launchAtLoginStatus = resolvedLaunchManager.queryStatus()
 
@@ -93,7 +107,8 @@ public final class ScrollEngineController: ObservableObject {
 
         let initialBundleID = self.frontmostAppBundleID
         let tapRuntime = ScrollEventTapRuntime(
-            initialConfig: loadedConfig,
+            initialConfig: initialResolution.effectiveConfig,
+            initialActiveDeviceKey: initialResolution.activeDeviceKey,
             initialFrontmostBundleID: initialBundleID,
             onTelemetry: { [weak self] batch in
                 Task { @MainActor [weak self] in
@@ -103,6 +118,11 @@ public final class ScrollEngineController: ObservableObject {
             onTapNeedsRecreation: { [weak self] in
                 Task { @MainActor [weak self] in
                     self?.handleTapInvalidationFromRuntime()
+                }
+            },
+            onTraceCompleted: { [weak self] generation, jsonString in
+                Task { @MainActor [weak self] in
+                    self?.applyCompletedTrace(generation: generation, jsonString: jsonString)
                 }
             }
         )
@@ -125,6 +145,7 @@ public final class ScrollEngineController: ObservableObject {
         updateAccessibilityTrustedIfChanged(SystemEnvironmentSupport.isAccessibilityTrusted(prompt: false))
         refreshConflictingApps()
         refreshDisplayMetrics()
+        reconcileActiveDeviceProfileAndPushToRuntime()
         reconcileTapLifecycle()
     }
 
@@ -140,6 +161,9 @@ public final class ScrollEngineController: ObservableObject {
     }
 
     public func shutdown() {
+        if isRecordingTrace {
+            stopTraceRecordingEarly()
+        }
         stop()
         hotplugMonitor?.stop()
         hotplugMonitor = nil
@@ -150,6 +174,79 @@ public final class ScrollEngineController: ObservableObject {
         runtime?.shutdown()
         runtime = nil
     }
+
+    // MARK: - Per-Device 独立配置与预设一键套用接口
+
+    /// 将指定厂牌预设应用至全局默认（`deviceKey == nil`）或指定外接鼠标（`deviceKey == "vvvv:pppp"`）
+    public func applyPreset(_ preset: MousePresetDescriptor, forDeviceKey deviceKey: String?) {
+        if let rawKey = deviceKey {
+            // 非空但格式非法的 deviceKey 直接忽略，绝不误落入全局分支篡改全局配置
+            guard let normKey = DeviceKey.normalize(rawKey) else { return }
+            var existing = config.deviceProfiles[normKey] ?? DeviceProfileOverride()
+            existing.presetID = preset.id
+            existing.mode = preset.mode
+            existing.speedPreset = preset.speedPreset
+            existing.stepSizeMultiplier = preset.stepSizeMultiplier
+            existing.invertHorizontalScroll = preset.invertHorizontalScroll
+            existing.freeSpinAdaptiveDamping = preset.freeSpinAdaptiveDamping
+            existing.preciseLowSpeed = preset.preciseLowSpeed
+            existing.fastScrollFlywheel = false
+            updateDeviceOverride(existing, forDeviceKey: normKey)
+        } else {
+            var updated = config
+            updated.mode = preset.mode
+            updated.speedPreset = preset.speedPreset
+            updated.stepSizeMultiplier = preset.stepSizeMultiplier
+            updated.invertHorizontalScroll = preset.invertHorizontalScroll
+            updated.freeSpinAdaptiveDamping = preset.freeSpinAdaptiveDamping
+            updated.preciseLowSpeed = preset.preciseLowSpeed
+            updated.fastScrollFlywheel = false
+            config = updated
+        }
+    }
+
+    /// 更新或清除（传 `nil` 或空覆盖）某台外接鼠标的独立参数覆盖
+    public func updateDeviceOverride(_ override: DeviceProfileOverride?, forDeviceKey deviceKey: String) {
+        guard let normKey = DeviceKey.normalize(deviceKey) else { return }
+        var updated = config
+        if let clean = override?.normalized(), clean.hasAnyOverride {
+            updated.deviceProfiles[normKey] = clean
+        } else {
+            updated.deviceProfiles.removeValue(forKey: normKey)
+        }
+        config = updated
+    }
+
+    // MARK: - 3 秒零隐私排障轨迹录制接口
+
+    public func startTraceRecording(durationSeconds: Double = 3.0) {
+        guard let runtime else { return }
+        let clampedDuration = min(max(durationSeconds.isFinite ? durationSeconds : 3.0, 0.1), 10.0)
+        let activeHint: TraceDeviceHint?
+        if let key = activeDeviceKey,
+           let matchedMouse = connectedMice.first(where: { $0.deviceKey == key })
+        {
+            activeHint = .from(mouse: matchedMouse)
+        } else if connectedMice.count == 1, let singleMouse = connectedMice.first {
+            activeHint = .from(mouse: singleMouse)
+        } else {
+            activeHint = nil
+        }
+
+        lastRecordedTraceJSON = nil
+        isRecordingTrace = true
+        activeTraceGeneration = runtime.startTraceRecording(
+            durationSeconds: clampedDuration,
+            deviceHint: activeHint
+        )
+    }
+
+    public func stopTraceRecordingEarly() {
+        guard isRecordingTrace else { return }
+        runtime?.stopTraceRecordingEarly()
+    }
+
+    // MARK: - 权限、设备刷新与系统设置联动
 
     public func requestAccessibilityPermission(prompt: Bool) {
         if prompt {
@@ -232,8 +329,22 @@ public final class ScrollEngineController: ObservableObject {
 
     public func refreshDevices() {
         let updated = HIDDeviceDetector.connectedExternalMice()
+        applyConnectedMiceUpdate(updated)
+    }
+
+    /// 仅供单元测试注入模拟连接鼠标组合验证归属状态机（不写磁盘）
+    func simulateConnectedMiceForTesting(_ simulatedMice: [ConnectedMouseInfo]) {
+        applyConnectedMiceUpdate(simulatedMice)
+    }
+
+    func inspectRuntimeStateForTesting() -> (config: WheelGlideConfig, activeDeviceKey: String?, isAnimating: Bool, wirePhase: WirePhaseState)? {
+        runtime?.inspectCurrentStateForTesting()
+    }
+
+    private func applyConnectedMiceUpdate(_ updated: [ConnectedMouseInfo]) {
         let hadMiceBefore = !connectedMice.isEmpty
         connectedMice = updated
+        reconcileActiveDeviceProfileAndPushToRuntime()
         if hadMiceBefore && updated.isEmpty {
             runtime?.sealActiveGestureIfNeeded()
         }
@@ -261,12 +372,12 @@ public final class ScrollEngineController: ObservableObject {
         }
     }
 
-    /// 完全恢复出厂默认配置（含清空排除应用）
+    /// 完全恢复出厂默认配置（含清空排除应用与设备覆盖）
     public func resetToDefaults() {
         config = .defaultConfig
     }
 
-    /// 仅恢复滚动手感与速度曲线参数（保留用户已配置的排除应用与侧键偏好）
+    /// 仅恢复滚动手感与速度曲线参数（保留用户已配置的排除应用、侧键偏好与设备独立档案）
     public func resetFeelParametersToDefaults() {
         let defaults = WheelGlideConfig.defaultConfig
         var updated = config
@@ -276,6 +387,7 @@ public final class ScrollEngineController: ObservableObject {
         updated.preciseLowSpeed = defaults.preciseLowSpeed
         updated.fastScrollFlywheel = defaults.fastScrollFlywheel
         updated.instantReverseStop = defaults.instantReverseStop
+        updated.freeSpinAdaptiveDamping = defaults.freeSpinAdaptiveDamping
         config = updated
     }
 
@@ -355,7 +467,40 @@ public final class ScrollEngineController: ObservableObject {
         return redacted ? rawReport.redacted() : rawReport
     }
 
-    // MARK: - 内部生命周期、权限退避与休眠唤醒协调
+    // MARK: - 内部生命周期、设备归属对账、权限退避与休眠唤醒协调
+
+    /// 在未写盘内存模式下直接注入初始配置（供独立 CLI 轨迹录制等零磁盘副作用场景使用）
+    public func applyInMemoryConfigWithoutSaving(_ memoryConfig: WheelGlideConfig) {
+        let sanitized = memoryConfig.normalized()
+        let resolution = ActiveDeviceResolver.resolve(config: sanitized, connectedMice: connectedMice)
+        activeDeviceKey = resolution.activeDeviceKey
+        isMultiMouseAmbiguous = resolution.isMultiMouseAmbiguous
+        runtime?.updateConfig(resolution.effectiveConfig, activeDeviceKey: resolution.activeDeviceKey)
+    }
+
+    private func reconcileActiveDeviceProfileAndPushToRuntime() {
+        let resolution = ActiveDeviceResolver.resolve(
+            config: config,
+            connectedMice: connectedMice
+        )
+        if activeDeviceKey != resolution.activeDeviceKey {
+            activeDeviceKey = resolution.activeDeviceKey
+        }
+        if isMultiMouseAmbiguous != resolution.isMultiMouseAmbiguous {
+            isMultiMouseAmbiguous = resolution.isMultiMouseAmbiguous
+        }
+        runtime?.updateConfig(resolution.effectiveConfig, activeDeviceKey: resolution.activeDeviceKey)
+    }
+
+    private func applyCompletedTrace(generation: UInt64, jsonString: String?) {
+        guard generation >= activeTraceGeneration else { return }
+        if let jsonString, !jsonString.isEmpty {
+            lastRecordedTraceJSON = jsonString
+        }
+        if generation == activeTraceGeneration {
+            isRecordingTrace = false
+        }
+    }
 
     private func updateAccessibilityTrustedIfChanged(_ trusted: Bool) {
         if isAccessibilityTrusted != trusted {

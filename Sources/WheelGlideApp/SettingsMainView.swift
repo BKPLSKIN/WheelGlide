@@ -1,13 +1,118 @@
 import AppKit
-import WheelGlideCore
 import SwiftUI
 import UniformTypeIdentifiers
+import WheelGlideCore
+
+private enum ProfileScopeTarget: Hashable {
+    case global
+    case device(String)
+}
+
+private enum PinnedMouseSelection: Hashable {
+    case automatic
+    case pinned(String)
+}
 
 struct SettingsMainView: View {
     @ObservedObject var controller: ScrollEngineController
     @ObservedObject var appTracker: ExternalAppTracker
+    @State private var selectedDeviceKey: String? = nil
     @State private var isBannerTroubleshootingExpanded: Bool = false
     @State private var isFooterTroubleshootingExpanded: Bool = false
+
+    // MARK: - 设备去重与配置作用域解析
+
+    private var distinctConnectedMice: [ConnectedMouseInfo] {
+        var seen = Set<String>()
+        var result: [ConnectedMouseInfo] = []
+        for mouse in controller.connectedMice {
+            let key = mouse.deviceKey
+            if seen.insert(key).inserted {
+                result.append(mouse)
+            }
+        }
+        return result
+    }
+
+    private var offlineCustomizedDeviceKeys: [String] {
+        let connectedKeys = Set(distinctConnectedMice.map(\.deviceKey))
+        return controller.config.deviceProfiles
+            .compactMap { key, override in
+                (override.hasAnyOverride && !connectedKeys.contains(key)) ? key : nil
+            }
+            .sorted()
+    }
+
+    private var validSelectableDeviceKeys: Set<String> {
+        var keys = Set(distinctConnectedMice.map(\.deviceKey))
+        keys.formUnion(offlineCustomizedDeviceKeys)
+        return keys
+    }
+
+    private var effectiveSelectedDeviceKey: String? {
+        guard let key = selectedDeviceKey, validSelectableDeviceKeys.contains(key) else {
+            return nil
+        }
+        return key
+    }
+
+    private var profileScopeBinding: Binding<ProfileScopeTarget> {
+        Binding(
+            get: {
+                if let key = effectiveSelectedDeviceKey {
+                    return .device(key)
+                }
+                return .global
+            },
+            set: { newTarget in
+                switch newTarget {
+                case .global:
+                    selectedDeviceKey = nil
+                case .device(let key):
+                    selectedDeviceKey = key
+                }
+            }
+        )
+    }
+
+    private var pinnedMouseBinding: Binding<PinnedMouseSelection> {
+        Binding(
+            get: {
+                if let pinned = controller.config.pinnedDeviceKey, !pinned.isEmpty {
+                    return .pinned(pinned)
+                }
+                return .automatic
+            },
+            set: { selection in
+                switch selection {
+                case .automatic:
+                    controller.config.pinnedDeviceKey = nil
+                case .pinned(let key):
+                    controller.config.pinnedDeviceKey = key
+                }
+            }
+        )
+    }
+
+    private var scopedEffectiveConfig: WheelGlideConfig {
+        controller.config.effectiveConfig(forDeviceKey: effectiveSelectedDeviceKey)
+    }
+
+    private var selectedDeviceOverride: DeviceProfileOverride? {
+        guard let key = effectiveSelectedDeviceKey else { return nil }
+        return controller.config.deviceProfiles[key]
+    }
+
+    private var selectedDeviceHasOverride: Bool {
+        selectedDeviceOverride?.hasAnyOverride == true
+    }
+
+    private var selectedConnectedMouse: ConnectedMouseInfo? {
+        guard let key = effectiveSelectedDeviceKey else { return nil }
+        return distinctConnectedMice.first { $0.deviceKey == key }
+    }
+
+    // MARK: - 双向绑定工厂（全局默认 vs 指定外接鼠标覆盖）
 
     private var masterEnabledBinding: Binding<Bool> {
         Binding(
@@ -32,12 +137,87 @@ struct SettingsMainView: View {
         )
     }
 
+    private func makeScopedBinding<Value: Equatable>(
+        globalKeyPath: WritableKeyPath<WheelGlideConfig, Value>,
+        overrideKeyPath: WritableKeyPath<DeviceProfileOverride, Value?>
+    ) -> Binding<Value> {
+        Binding(
+            get: {
+                scopedEffectiveConfig[keyPath: globalKeyPath]
+            },
+            set: { newValue in
+                if let key = effectiveSelectedDeviceKey {
+                    var override = controller.config.deviceProfiles[key] ?? DeviceProfileOverride()
+                    override[keyPath: overrideKeyPath] = newValue
+                    controller.updateDeviceOverride(override, forDeviceKey: key)
+                } else {
+                    controller.config[keyPath: globalKeyPath] = newValue
+                }
+            }
+        )
+    }
+
+    private var invertVerticalBinding: Binding<Bool> {
+        makeScopedBinding(
+            globalKeyPath: \.invertMouseScroll,
+            overrideKeyPath: \.invertMouseScroll
+        )
+    }
+
+    private var invertHorizontalBinding: Binding<Bool> {
+        makeScopedBinding(
+            globalKeyPath: \.invertHorizontalScroll,
+            overrideKeyPath: \.invertHorizontalScroll
+        )
+    }
+
+    private var speedPresetBinding: Binding<ScrollSpeedPreset> {
+        makeScopedBinding(
+            globalKeyPath: \.speedPreset,
+            overrideKeyPath: \.speedPreset
+        )
+    }
+
     private var sliderMultiplierBinding: Binding<Double> {
         Binding(
-            get: { min(max(controller.config.stepSizeMultiplier, 0.5), 2.5) },
+            get: { min(max(scopedEffectiveConfig.stepSizeMultiplier, 0.5), 2.5) },
             set: { newValue in
-                controller.config.stepSizeMultiplier = newValue
+                if let key = effectiveSelectedDeviceKey {
+                    var override = controller.config.deviceProfiles[key] ?? DeviceProfileOverride()
+                    override.stepSizeMultiplier = newValue
+                    controller.updateDeviceOverride(override, forDeviceKey: key)
+                } else {
+                    controller.config.stepSizeMultiplier = newValue
+                }
             }
+        )
+    }
+
+    private var preciseLowSpeedBinding: Binding<Bool> {
+        makeScopedBinding(
+            globalKeyPath: \.preciseLowSpeed,
+            overrideKeyPath: \.preciseLowSpeed
+        )
+    }
+
+    private var freeSpinAdaptiveBinding: Binding<Bool> {
+        makeScopedBinding(
+            globalKeyPath: \.freeSpinAdaptiveDamping,
+            overrideKeyPath: \.freeSpinAdaptiveDamping
+        )
+    }
+
+    private var flywheelBinding: Binding<Bool> {
+        makeScopedBinding(
+            globalKeyPath: \.fastScrollFlywheel,
+            overrideKeyPath: \.fastScrollFlywheel
+        )
+    }
+
+    private var reverseStopBinding: Binding<Bool> {
+        makeScopedBinding(
+            globalKeyPath: \.instantReverseStop,
+            overrideKeyPath: \.instantReverseStop
         )
     }
 
@@ -58,7 +238,7 @@ struct SettingsMainView: View {
 
             Divider()
 
-            // 右侧：实时滚轮事件监视器（Live Telemetry）
+            // 右侧：实时滚轮事件监视器与 3 秒脱敏轨迹录制面板
             LiveTelemetryView(controller: controller)
                 .frame(width: 370)
         }
@@ -139,6 +319,14 @@ struct SettingsMainView: View {
                 accessibilityPermissionBanner
             }
 
+            // 多外接鼠标并存锁定提示条（歧义态、多鼠同时在线或已手动指定态）
+            if controller.isMultiMouseAmbiguous
+                || (controller.config.pinnedDeviceKey?.isEmpty == false)
+                || distinctConnectedMice.count >= 2
+            {
+                multiMousePinningBanner
+            }
+
             // 已连接外接鼠标硬件卡片区
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
@@ -180,6 +368,95 @@ struct SettingsMainView: View {
                     .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
             )
         }
+    }
+
+    private var multiMousePinningBanner: some View {
+        let isAmbiguous = controller.isMultiMouseAmbiguous
+        let currentPinned = controller.config.pinnedDeviceKey
+        let hasPinned = (currentPinned?.isEmpty == false)
+        let tintColor: Color = isAmbiguous ? .orange : (hasPinned ? .accentColor : .secondary)
+        let connectedKeys = Set(distinctConnectedMice.map(\.deviceKey))
+
+        let bannerTitle: String = {
+            if isAmbiguous {
+                return L10n.tr("settings.multimouse.ambiguous_title")
+            }
+            if hasPinned {
+                return L10n.tr("settings.multimouse.pinned_title")
+            }
+            return L10n.tr("settings.multimouse.multi_connected_title")
+        }()
+
+        let bannerBody: String = {
+            if isAmbiguous {
+                return L10n.tr("settings.multimouse.ambiguous_body")
+            }
+            if hasPinned {
+                return L10n.tr("settings.multimouse.pinned_body")
+            }
+            return L10n.tr("settings.multimouse.multi_connected_body")
+        }()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: isAmbiguous ? "computermouse" : (hasPinned ? "pin.circle.fill" : "computermouse.fill"))
+                    .font(.title3)
+                    .foregroundStyle(tintColor)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(bannerTitle)
+                        .font(.subheadline.weight(.semibold))
+
+                    Text(bannerBody)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            HStack(spacing: 10) {
+                Text(L10n.tr("settings.multimouse.picker_label"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                Picker(L10n.tr("settings.multimouse.picker_label"), selection: pinnedMouseBinding) {
+                    Text(L10n.tr("settings.multimouse.auto_option"))
+                        .tag(PinnedMouseSelection.automatic)
+
+                    ForEach(distinctConnectedMice) { mouse in
+                        Text(MouseFormatting.deviceTitle(for: mouse))
+                            .tag(PinnedMouseSelection.pinned(mouse.deviceKey))
+                    }
+
+                    if let pinned = currentPinned, !pinned.isEmpty, !connectedKeys.contains(pinned) {
+                        Text(L10n.format("settings.profile.offline_fmt", pinned))
+                            .tag(PinnedMouseSelection.pinned(pinned))
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .controlSize(.small)
+
+                Spacer()
+
+                if currentPinned != nil {
+                    Button(L10n.tr("settings.multimouse.reset_auto")) {
+                        controller.config.pinnedDeviceKey = nil
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        }
+        .padding(14)
+        .background(
+            tintColor.opacity(0.10),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(tintColor.opacity(0.40), lineWidth: 1)
+        )
     }
 
     private var appTranslocationBanner: some View {
@@ -427,53 +704,199 @@ struct SettingsMainView: View {
     }
 
     private func connectedMouseCard(_ mouse: ConnectedMouseInfo) -> some View {
+        let key = mouse.deviceKey
         let hz = MouseFormatting.pollingRateHz(for: mouse)
-        return HStack(spacing: 12) {
-            Image(systemName: "computermouse.fill")
-                .font(.title3)
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 32, height: 32)
-                .background(
-                    Color.accentColor.opacity(0.12),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                )
-                .accessibilityHidden(true)
+        let isEditingThisMouse = (effectiveSelectedDeviceKey == key)
+        let isActiveMouse = (!controller.isMultiMouseAmbiguous && controller.activeDeviceKey == key)
+        let deviceOverride = controller.config.deviceProfiles[key]
+        let hasCustomProfile = (deviceOverride?.hasAnyOverride == true)
+        let isReceiver = mouse.isWirelessReceiver || MousePresetCatalog.isUSBWirelessReceiver(mouse)
+        let recommended = isReceiver ? nil : MousePresetCatalog.recommendedPreset(for: mouse)
+        let appliedPreset = resolvedPreset(forID: deviceOverride?.presetID)
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(mouse.productName)
-                        .font(.subheadline.weight(.semibold))
-                    if !mouse.manufacturer.isEmpty {
-                        Text("· \(mouse.manufacturer)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Image(systemName: "computermouse.fill")
+                    .font(.title3)
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 32, height: 32)
+                    .background(
+                        Color.accentColor.opacity(0.12),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(mouse.productName)
+                            .font(.subheadline.weight(.semibold))
+                        if !mouse.manufacturer.isEmpty {
+                            Text("· \(mouse.manufacturer)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if isActiveMouse {
+                            badgeCapsule(L10n.tr("settings.devices.active_badge"), color: .green)
+                        }
+                        if hasCustomProfile {
+                            badgeCapsule(L10n.tr("settings.devices.custom_badge"), color: .accentColor)
+                        }
+                        if isReceiver {
+                            badgeCapsule(L10n.tr("settings.devices.receiver_badge"), color: .secondary)
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        hardwareMetaPill(
+                            mouse.transport.isEmpty
+                                ? L10n.tr("settings.devices.external_transport")
+                                : mouse.transport
+                        )
+                        hardwareMetaPill(L10n.format("settings.devices.buttons_fmt", mouse.buttonCount))
+                        if let hz {
+                            hardwareMetaPill(
+                                L10n.format("settings.devices.polling_fmt", hz),
+                                highlight: hz >= 1000
+                            )
+                        }
+                        hardwareMetaPill(key)
                     }
                 }
 
+                Spacer(minLength: 6)
+
                 HStack(spacing: 6) {
-                    hardwareMetaPill(
-                        mouse.transport.isEmpty
-                            ? L10n.tr("settings.devices.external_transport")
-                            : mouse.transport
-                    )
-                    hardwareMetaPill(L10n.format("settings.devices.buttons_fmt", mouse.buttonCount))
-                    if let hz {
-                        hardwareMetaPill(
-                            L10n.format("settings.devices.polling_fmt", hz),
-                            highlight: hz >= 1000
+                    Button {
+                        if isEditingThisMouse {
+                            selectedDeviceKey = nil
+                        } else {
+                            selectedDeviceKey = key
+                        }
+                    } label: {
+                        Label(
+                            isEditingThisMouse
+                                ? L10n.tr("settings.devices.editing_button")
+                                : L10n.tr("settings.devices.configure_button"),
+                            systemImage: isEditingThisMouse ? "checkmark.circle.fill" : "slider.horizontal.3"
                         )
+                        .font(.caption)
                     }
-                    hardwareMetaPill(MouseFormatting.vidPidHex(for: mouse))
+                    .buttonStyle(.bordered)
+                    .tint(isEditingThisMouse ? .accentColor : nil)
+                    .controlSize(.small)
+
+                    vendorPresetsMenu(
+                        label: L10n.tr("settings.devices.presets_menu"),
+                        targetDeviceKey: key,
+                        currentPresetID: deviceOverride?.presetID,
+                        hasCustomOverride: hasCustomProfile,
+                        selectTargetOnApply: true
+                    )
                 }
             }
 
-            Spacer()
+            if isReceiver {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "antenna.radiowaves.left.and.right")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 1)
+                    Text(L10n.tr("settings.devices.receiver_hint"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            } else if let recommended {
+                if appliedPreset?.id == recommended.id {
+                    let isCustomized = isEffectiveConfigCustomized(
+                        controller.config.effectiveConfig(forDeviceKey: key),
+                        fromPreset: recommended
+                    )
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.seal.fill")
+                            .font(.caption)
+                            .foregroundStyle(isCustomized ? Color.accentColor : .green)
+                        Text(
+                            L10n.format(
+                                isCustomized
+                                    ? "settings.devices.applied_preset_custom_fmt"
+                                    : "settings.devices.applied_preset_fmt",
+                                L10n.presetDisplayName(for: recommended)
+                            )
+                        )
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        Image(systemName: "sparkles")
+                            .font(.caption)
+                            .foregroundStyle(Color.accentColor)
+                        Text(L10n.format("settings.devices.recommended_fmt", L10n.presetDisplayName(for: recommended)))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Button(L10n.tr("settings.devices.apply_recommended")) {
+                            controller.applyPreset(recommended, forDeviceKey: key)
+                            selectedDeviceKey = key
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(
+                        Color.accentColor.opacity(0.09),
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+                }
+            } else if let appliedPreset {
+                let isCustomized = isEffectiveConfigCustomized(
+                    controller.config.effectiveConfig(forDeviceKey: key),
+                    fromPreset: appliedPreset
+                )
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.caption)
+                        .foregroundStyle(isCustomized ? Color.accentColor : .green)
+                    Text(
+                        L10n.format(
+                            isCustomized
+                                ? "settings.devices.applied_preset_custom_fmt"
+                                : "settings.devices.applied_preset_fmt",
+                            L10n.presetDisplayName(for: appliedPreset)
+                        )
+                    )
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                }
+            }
         }
         .padding(10)
         .background(
-            Color.primary.opacity(0.03),
+            isEditingThisMouse ? Color.accentColor.opacity(0.06) : Color.primary.opacity(0.03),
             in: RoundedRectangle(cornerRadius: 9, style: .continuous)
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(
+                    isEditingThisMouse ? Color.accentColor.opacity(0.45) : Color.clear,
+                    lineWidth: 1.2
+                )
+        )
+    }
+
+    private func badgeCapsule(_ title: String, color: Color) -> some View {
+        Text(title)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(color.opacity(0.14), in: Capsule())
     }
 
     private func hardwareMetaPill(_ text: String, highlight: Bool = false) -> some View {
@@ -488,17 +911,105 @@ struct SettingsMainView: View {
             )
     }
 
-    // MARK: - 2. 滚动方向与手感核心区
+    private func resolvedPreset(forID presetID: String?) -> MousePresetDescriptor? {
+        guard let presetID, !presetID.isEmpty else { return nil }
+        return MousePresetCatalog.allPresets.first { $0.id == presetID }
+    }
+
+    private func isEffectiveConfigCustomized(
+        _ config: WheelGlideConfig,
+        fromPreset preset: MousePresetDescriptor
+    ) -> Bool {
+        config.mode != preset.mode
+            || config.speedPreset != preset.speedPreset
+            || abs(config.stepSizeMultiplier - preset.stepSizeMultiplier) > 0.001
+            || config.invertHorizontalScroll != preset.invertHorizontalScroll
+            || config.freeSpinAdaptiveDamping != preset.freeSpinAdaptiveDamping
+            || config.preciseLowSpeed != preset.preciseLowSpeed
+            || config.fastScrollFlywheel != false
+    }
+
+    private func vendorPresetsMenu(
+        label: String,
+        targetDeviceKey: String?,
+        currentPresetID: String?,
+        hasCustomOverride: Bool,
+        selectTargetOnApply: Bool
+    ) -> some View {
+        Menu {
+            Section(
+                targetDeviceKey == nil
+                    ? L10n.tr("settings.profile.vendor_presets_apply_global")
+                    : L10n.tr("settings.profile.vendor_presets_apply_device")
+            ) {
+                ForEach(MousePresetCatalog.allPresets) { preset in
+                    Button {
+                        controller.applyPreset(preset, forDeviceKey: targetDeviceKey)
+                        if selectTargetOnApply, let targetDeviceKey {
+                            selectedDeviceKey = targetDeviceKey
+                        }
+                    } label: {
+                        if currentPresetID == preset.id {
+                            Label(
+                                "\(L10n.presetDisplayName(for: preset)) — \(L10n.presetSummary(for: preset))",
+                                systemImage: "checkmark"
+                            )
+                        } else {
+                            Text("\(L10n.presetDisplayName(for: preset)) — \(L10n.presetSummary(for: preset))")
+                        }
+                    }
+                }
+            }
+
+            if let targetDeviceKey, hasCustomOverride {
+                Divider()
+                Button(role: .destructive) {
+                    controller.updateDeviceOverride(nil, forDeviceKey: targetDeviceKey)
+                } label: {
+                    Label(
+                        L10n.tr("settings.profile.clear_override"),
+                        systemImage: "arrow.uturn.backward"
+                    )
+                }
+            }
+        } label: {
+            Label(label, systemImage: "wand.and.stars")
+                .font(.caption)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(
+            Color.primary.opacity(0.06),
+            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+        )
+    }
+
+    // MARK: - 2. 滚动方向与手感核心区（支持全局默认 / 按设备覆盖无缝切换）
 
     private var directionAndFeelSection: some View {
         SectionCard(title: L10n.tr("settings.feel.section_title"), symbol: "dial.high.fill") {
             VStack(alignment: .leading, spacing: 14) {
-                // 独立反转开关
-                SettingToggleRow(
-                    title: L10n.tr("settings.feel.invert_title"),
-                    subtitle: L10n.tr("settings.feel.invert_subtitle"),
-                    isOn: $controller.config.invertMouseScroll
-                )
+                // 顶部：配置作用范围（Profile Target）与主流鼠标预设栏
+                profileScopeControlBar
+
+                Divider()
+
+                // X / Y 双轴独立方向反转
+                VStack(alignment: .leading, spacing: 10) {
+                    SettingToggleRow(
+                        title: L10n.tr("settings.feel.invert_vertical_title"),
+                        subtitle: L10n.tr("settings.feel.invert_vertical_subtitle"),
+                        isOn: invertVerticalBinding
+                    )
+
+                    SettingToggleRow(
+                        title: L10n.tr("settings.feel.invert_horizontal_title"),
+                        subtitle: L10n.tr("settings.feel.invert_horizontal_subtitle"),
+                        isOn: invertHorizontalBinding
+                    )
+                }
 
                 Divider()
 
@@ -516,13 +1027,13 @@ struct SettingsMainView: View {
 
                 Divider()
 
-                // 速度档位 + 步长倍率滑块 + 恢复默认手感
+                // 速度档位 + 步长倍率滑块 + 恢复默认手感 / 恢复跟随全局
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Text(L10n.tr("settings.feel.speed_preset"))
                             .font(.subheadline.weight(.medium))
                         Spacer()
-                        Picker(L10n.tr("settings.feel.speed_preset"), selection: $controller.config.speedPreset) {
+                        Picker(L10n.tr("settings.feel.speed_preset"), selection: speedPresetBinding) {
                             ForEach(ScrollSpeedPreset.allCases, id: \.self) { preset in
                                 Text(L10n.speedPresetTitle(for: preset)).tag(preset)
                             }
@@ -538,14 +1049,24 @@ struct SettingsMainView: View {
                             Text(L10n.tr("settings.feel.step_multiplier"))
                                 .font(.subheadline.weight(.medium))
                             Spacer()
-                            Text(String(format: "%.2fx", controller.config.stepSizeMultiplier))
+                            Text(String(format: "%.2fx", scopedEffectiveConfig.stepSizeMultiplier))
                                 .font(.system(.subheadline, design: .monospaced).weight(.semibold))
                                 .foregroundStyle(Color.accentColor)
-                            Button(L10n.tr("settings.feel.reset_defaults")) {
-                                controller.resetFeelParametersToDefaults()
+
+                            if let key = effectiveSelectedDeviceKey {
+                                Button(L10n.tr("settings.profile.clear_override_short")) {
+                                    controller.updateDeviceOverride(nil, forDeviceKey: key)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(!selectedDeviceHasOverride)
+                            } else {
+                                Button(L10n.tr("settings.feel.reset_defaults")) {
+                                    controller.resetFeelParametersToDefaults()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
                         }
 
                         HStack(spacing: 8) {
@@ -558,7 +1079,9 @@ struct SettingsMainView: View {
                                 step: 0.05
                             )
                             .accessibilityLabel(Text(L10n.tr("settings.feel.step_multiplier")))
-                            .accessibilityValue(Text(String(format: "%.2fx", controller.config.stepSizeMultiplier)))
+                            .accessibilityValue(
+                                Text(String(format: "%.2fx", scopedEffectiveConfig.stepSizeMultiplier))
+                            )
                             Text("2.5x")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
@@ -568,35 +1091,166 @@ struct SettingsMainView: View {
 
                 Divider()
 
-                // 进阶手感开关
+                // 进阶物理手感开关（含无极飞轮自适应短阻尼）
                 VStack(alignment: .leading, spacing: 10) {
                     Text(L10n.tr("settings.feel.advanced_heading"))
                         .font(.subheadline.weight(.medium))
 
                     SettingToggleRow(
+                        title: L10n.tr("settings.feel.freespin_adaptive_title"),
+                        subtitle: L10n.tr("settings.feel.freespin_adaptive_subtitle"),
+                        isOn: freeSpinAdaptiveBinding
+                    )
+
+                    SettingToggleRow(
                         title: L10n.tr("settings.feel.precise_title"),
                         subtitle: L10n.tr("settings.feel.precise_subtitle"),
-                        isOn: $controller.config.preciseLowSpeed
+                        isOn: preciseLowSpeedBinding
                     )
 
                     SettingToggleRow(
                         title: L10n.tr("settings.feel.flywheel_title"),
                         subtitle: L10n.tr("settings.feel.flywheel_subtitle"),
-                        isOn: $controller.config.fastScrollFlywheel
+                        isOn: flywheelBinding
                     )
 
                     SettingToggleRow(
                         title: L10n.tr("settings.feel.reverse_stop_title"),
                         subtitle: L10n.tr("settings.feel.reverse_stop_subtitle"),
-                        isOn: $controller.config.instantReverseStop
+                        isOn: reverseStopBinding
                     )
                 }
             }
         }
     }
 
+    private var profileScopeControlBar: some View {
+        let selectedMouse = selectedConnectedMouse
+        let isReceiver = selectedMouse.map {
+            $0.isWirelessReceiver || MousePresetCatalog.isUSBWirelessReceiver($0)
+        } ?? false
+        let recommended: MousePresetDescriptor? = {
+            guard let selectedMouse, !isReceiver else { return nil }
+            return MousePresetCatalog.recommendedPreset(for: selectedMouse)
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Label(L10n.tr("settings.profile.target_label"), systemImage: "scope")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                Picker(L10n.tr("settings.profile.target_label"), selection: profileScopeBinding) {
+                    Text(L10n.tr("settings.profile.global_default"))
+                        .tag(ProfileScopeTarget.global)
+
+                    ForEach(distinctConnectedMice) { mouse in
+                        let hasCustom = (controller.config.deviceProfiles[mouse.deviceKey]?.hasAnyOverride == true)
+                        let label = hasCustom
+                            ? "\(MouseFormatting.deviceTitle(for: mouse)) · ★"
+                            : MouseFormatting.deviceTitle(for: mouse)
+                        Text(label)
+                            .tag(ProfileScopeTarget.device(mouse.deviceKey))
+                    }
+
+                    ForEach(offlineCustomizedDeviceKeys, id: \.self) { offlineKey in
+                        Text(L10n.format("settings.profile.offline_fmt", offlineKey))
+                            .tag(ProfileScopeTarget.device(offlineKey))
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .controlSize(.small)
+
+                if effectiveSelectedDeviceKey != nil {
+                    if selectedDeviceHasOverride {
+                        badgeCapsule(L10n.tr("settings.profile.badge_custom"), color: .accentColor)
+                    } else {
+                        badgeCapsule(L10n.tr("settings.profile.badge_inheriting"), color: .secondary)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                vendorPresetsMenu(
+                    label: L10n.tr("settings.profile.vendor_presets"),
+                    targetDeviceKey: effectiveSelectedDeviceKey,
+                    currentPresetID: selectedDeviceOverride?.presetID,
+                    hasCustomOverride: selectedDeviceHasOverride,
+                    selectTargetOnApply: false
+                )
+            }
+
+            if let key = effectiveSelectedDeviceKey {
+                let targetName = selectedMouse.map { MouseFormatting.deviceTitle(for: $0) } ?? key
+                HStack(alignment: .center, spacing: 8) {
+                    Text(
+                        selectedDeviceHasOverride
+                            ? L10n.format("settings.profile.scope_hint_device_custom", targetName)
+                            : L10n.format("settings.profile.scope_hint_device_inherit", targetName)
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                    Spacer(minLength: 4)
+
+                    if selectedDeviceHasOverride {
+                        Button {
+                            controller.updateDeviceOverride(nil, forDeviceKey: key)
+                        } label: {
+                            Label(
+                                L10n.tr("settings.profile.clear_override"),
+                                systemImage: "arrow.uturn.backward"
+                            )
+                            .font(.caption2)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+
+                if isReceiver {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "antenna.radiowaves.left.and.right")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text(L10n.tr("settings.devices.receiver_hint"))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else if let recommended, selectedDeviceOverride?.presetID != recommended.id {
+                    HStack(spacing: 8) {
+                        Image(systemName: "sparkles")
+                            .font(.caption)
+                            .foregroundStyle(Color.accentColor)
+                        Text(L10n.format("settings.devices.recommended_fmt", L10n.presetDisplayName(for: recommended)))
+                            .font(.caption.weight(.medium))
+                        Spacer()
+                        Button(L10n.tr("settings.devices.apply_recommended")) {
+                            controller.applyPreset(recommended, forDeviceKey: key)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                    }
+                }
+            } else {
+                Text(L10n.tr("settings.profile.scope_hint_global"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(10)
+        .background(
+            Color.primary.opacity(0.035),
+            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+        )
+    }
+
     private func modeCard(_ mode: ScrollMode) -> some View {
-        let isSelected = controller.config.mode == mode
+        let isSelected = scopedEffectiveConfig.mode == mode
         let symbol: String = {
             switch mode {
             case .linear: return "stairs"
@@ -606,7 +1260,13 @@ struct SettingsMainView: View {
         }()
 
         return Button {
-            controller.config.mode = mode
+            if let key = effectiveSelectedDeviceKey {
+                var override = controller.config.deviceProfiles[key] ?? DeviceProfileOverride()
+                override.mode = mode
+                controller.updateDeviceOverride(override, forDeviceKey: key)
+            } else {
+                controller.config.mode = mode
+            }
         } label: {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
@@ -926,10 +1586,11 @@ struct SettingsMainView: View {
         if !controller.isAccessibilityTrusted {
             return L10n.tr("settings.status.desc_untrusted")
         }
+        let runtimeEffective = controller.config.effectiveConfig(forDeviceKey: controller.activeDeviceKey)
         return L10n.format(
             "settings.status.desc_active",
             fps,
-            MouseFormatting.modeCardTitle(for: controller.config.mode)
+            MouseFormatting.modeCardTitle(for: runtimeEffective.mode)
         )
     }
 }

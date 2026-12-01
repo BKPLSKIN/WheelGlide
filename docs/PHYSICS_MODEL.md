@@ -107,9 +107,41 @@ Because $T$ is fixed (`160 ms` or `320 ms`), motion **always settles within 0.32
    $$D_{\text{new}} = \min\!\Big(R + \Delta D_k,\; \lfloor 2.5 \times L_{\text{viewport}} \rfloor\Big)$$
    On a `1080 pt` vertical display, pending scroll distance can never exceed `2,700 px`, preventing Logitech MX Master MagSpeed free-spin bursts from accumulating tens of thousands of pixels.
 
-2. **Orthogonal Dual-Axis Channels**:
-   Vertical (`Axis 1`) and Horizontal (`Axis 2`) discrete deltas maintain independent velocity estimators, damping curves, and sub-pixel accumulators while sharing a unified Quartz phase lifecycle (`PhaseLifecycle`). Diagonal discrete trackball/tilt packets (`isContinuous == 0` with both axes non-zero, as well as `line`-only or `fixedPt`-only discrete packets) are properly intercepted, direction-inverted, and emitted together in each frame.
+2. **Orthogonal Dual-Axis Channels & Unified Wire-Phase Coordinator (`v1.1.0`)**:
+   Vertical (`Axis 1`) and Horizontal (`Axis 2`) discrete deltas maintain completely independent velocity estimators, free-spin detectors, viscous curves, accrued floating-point progress, and sub-pixel accumulators (`IndependentAxisChannel`), while sharing a single compile-time mutually exclusive Quartz phase stream (`SyntheticFramePhase`: `unphased | gesture(GesturePhase) | momentum(MomentumPhase)`):
+   - **Physical-Source Polarity**: Pure `Axis 1` obeys `invertMouseScroll`; native horizontal `Axis 2` (thumbwheels / tilt wheels) obeys `invertHorizontalScroll` (default `false`); `Shift + pure Axis 1 -> X` inherits `invertMouseScroll` because the user's finger actuates the vertical primary wheel, then strips `Shift`.
+   - **Cross-Axis Momentum Catch (`catchOtherAxis`)**: When axis $A$ is coasting in `CGMomentumScrollPhase` and axis $B$ receives a fresh discrete notch, the engine emits `(0, 0, MomentumEnd)` to terminate the prior momentum, truncates and resets axis $A$'s remaining coasting tail (accounting it in `totalDroppedSignedPixels`), and immediately opens `Began` on axis $B$ (while under `.carry` or active gesture superposition, an untouched axis's `isFirstStepInCycle` flag is never mutated, eliminating premature `1 px` rounding jumps).
+   - **Per-Axis Independent Reverse Brake**: Reversing axis $A$ while axis $B$ remains active (e.g., `[Y-, X+]`) brakes and clears only axis $A$ while preserving axis $B$'s curve and phase seamlessly; full closure (`Ended/MomentumEnd -> mayBegin -> cancelled`) is emitted only when no active axis survives.
+   - **Shared Half-Frame Coalescing Gate (`minImmediateInterval = 0.5 / Hz`) & Exact Accrual Conservation**: Rapid inputs and early timer wakes arriving within `< 0.5 / Hz` of the previous motion packet share `nextAllowedMotionTimestamp`; throttled inputs accrue exact elapsed curve displacement $p(t) - p_{\text{last}}$ into `pendingEarnedFloat` and retarget from $t$ without advancing an extra `1 / Hz` frame, coalescing dense multi-axis ticks into a single 2D `(dy, dx, Changed)` packet while preserving the exact invariant (with cross-display viewport shrinkage explicitly recorded in `totalDroppedSignedPixels`):
+     $$D_{\text{curve}}(t) - p_{\text{last}} + E_{\text{earned}} + r_{\text{subpixel}} \equiv R_{\text{remainingInt}}$$
 
-3. **Exact Integer Conservation & Monotonicity Invariants**:
+3. **Exact Integer Conservation, `1 px` Micro-Step Closure & Monotonicity Invariants**:
    - **Monotonic Curve Sampling**: Even under non-monotonic frame timestamps, sampled curve progress enforces $p_n = \min(D, \max(p_{n-1}, x(t_n)))$, preventing backward steps or overshoot.
    - **Biased First-Frame + Residual Accumulation**: `SubPixelAccumulator` rounds the first step of an impulse away from zero (`ceil` / `floor`) for zero-latency visual response, rounds intermediate frames toward zero (skipping `0 px` frames so `Began/Changed` never zero out host scroll velocity), and flushes exact remaining integer budget at $t \ge T$ so $\sum_n \Delta y_n \equiv D$ with **zero pixel error**.
+   - **Guaranteed Wire-Phase Closure**: Frame stepping stays armed whenever `wirePhase != .idle`, ensuring even a single `1 px` micro-step (`Option` precise mode at `0.1x` multiplier) whose entire integer budget is emitted on `Began` cleanly closes with `Ended -> mayBegin -> cancelled` on the very next tick.
+
+---
+
+## 6. Stage 5: MagSpeed Free-Spin Adaptive Short Damping & Finger-Catch Brake / 自由飞轮分簇识别、几何压缩短阻尼与手指按停急刹 (`v1.1.0`)
+
+Electromagnetic free-spinning wheels (such as Logitech MX Master / MX Anywhere MagSpeed) already possess physical rotational inertia. Applying a fixed `320 ms` software tail on top of `80–200 ticks/s` hardware spin creates "double inertia" (`600–900 px` of residual software backlog after the wheel physically stops).
+
+### 6.1 Anti-BLE Coalescing Clustered Rate Estimator & Hysteresis / 抗蓝牙 15ms 合包分簇测频与迟滞状态机
+BLE connection intervals (`7.5–15 ms`) frequently deliver 2–3 queued reports within `< 2 ms`. `FreeSpinDetector` merges ticks arriving within `2 ms` of a cluster's head into a single delivery cluster $(b_j, m_j)$ and evaluates sustained rate only across $\ge 3$ clusters spanning $\ge 15\text{ ms}$:
+
+$$f_{\text{cluster}} = \min\!\left(\frac{\sum_{j=0}^{k-1} m_j}{b_k - b_0},\; 400\right)\ \text{ticks/s}$$
+
+- **Engage (`.ratchet -> .freeSpin`)**: Requires $\ge 8$ consecutive same-direction, same-source ticks, $f_{\text{cluster}} \ge 75\text{ ticks/s}$, and maximum inter-cluster gap $\le 30\text{ ms}$. Ordinary `3–6` notch flicks and multi-swipe finger repositioning (`> 30 ms` gap) **never** trigger short damping.
+- **Disengage (`.freeSpin -> .ratchet`)**: Hysteresis band exits only when $f_{\text{cluster}} < 45\text{ ticks/s}$, idle gap exceeds `180 ms`, or direction reverses.
+
+### 6.2 Positive-Parameter Geometric Curve Compression / 正参数几何平滑压缩
+With smooth ramp engagement $u(t) \in [0, 1]$ and Hermite weight $w(t) = u^2(3 - 2u)$, viscous parameters compress continuously from $(\tau_0, T_0) = (85\text{ ms}, 320\text{ ms})$ to a tight tracking tail $(\tau_{\text{short}}, T_{\text{short}}) = (10\text{ ms}, 32\text{ ms})$ while suppressing consecutive-swipe multiplication and applying a $C^1$-continuous $\tanh$ velocity soft cap:
+
+$$\tau_{\text{eff}}(w) = \tau_0 \left(\frac{10\text{ ms}}{\tau_0}\right)^w, \qquad T_{\text{eff}}(w) = T_0 \left(\frac{32\text{ ms}}{T_0}\right)^w$$
+
+### 6.3 Adaptive Finger-Catch Stop / 手指按停自适应急刹
+When the user physically grabs a spinning MagSpeed wheel, incoming ticks cease abruptly. During `.freeSpin`, each frame tick checks whether elapsed silence exceeds the frequency-adaptive catch threshold:
+
+$$g(f) = \mathrm{clamp}\!\left(\frac{2.5}{f} + 12\text{ ms},\; 24\text{ ms},\; 48\text{ ms}\right)$$
+
+Upon detection (if the `32 ms` short-tail horizon has not already elapsed), the channel transitions onto a bounded integer-conserving `6 ms / 16 ms` brake curve derived from $v(t)$ (recording truncated backlog in `totalDroppedSignedPixels` and resetting the free-spin ramp immediately upon completion or idle pause), bringing motion and host phases to a crisp, complete `.idle` stop within `< 50 ms` across both `60 Hz` and `120 Hz` displays (`< 45 ms` at `120 Hz`).

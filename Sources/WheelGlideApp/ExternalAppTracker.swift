@@ -129,7 +129,19 @@ enum MouseFormatting {
     }
 
     static func vidPidHex(for mouse: ConnectedMouseInfo) -> String {
-        String(format: "0x%04X:0x%04X", mouse.vendorID, mouse.productID)
+        mouse.deviceKey
+    }
+
+    static func deviceTitle(for mouse: ConnectedMouseInfo) -> String {
+        "\(mouse.productName) (\(mouse.deviceKey))"
+    }
+
+    static func byteSizeSummary(utf8ByteCount: Int) -> String {
+        if utf8ByteCount < 1024 {
+            return "\(utf8ByteCount) B"
+        }
+        let kb = Double(utf8ByteCount) / 1024.0
+        return String(format: "%.1f KB", kb)
     }
 
     static func signedInt(_ value: Int64) -> String {

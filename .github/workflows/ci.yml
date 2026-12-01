@@ -39,19 +39,28 @@ jobs:
       - name: Resolve version & archive metadata
         id: meta
         run: |
+          DEFAULT_VERSION="$(sed -n 's/^RAW_APP_VERSION=.*:-\([0-9][^}]*\)}.*/\1/p' ./scripts/build_app.sh)"
+          DEFAULT_BUILD="$(sed -n 's/^BUILD_NUMBER=.*:-\([0-9][^}]*\)}.*/\1/p' ./scripts/build_app.sh)"
+          [[ -n "${DEFAULT_VERSION}" ]] || { echo "Failed to parse default version from scripts/build_app.sh" >&2; exit 1; }
+          [[ -n "${DEFAULT_BUILD}" ]] || { echo "Failed to parse default build number from scripts/build_app.sh" >&2; exit 1; }
+
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
             ARCHIVE_NAME="WheelGlide-v${VERSION}-universal-macos.zip"
             ARTIFACT_NAME="WheelGlide-v${VERSION}-universal-macos"
+            IS_TAG="1"
           else
-            VERSION="1.0.0"
+            VERSION="${DEFAULT_VERSION}"
             ARCHIVE_NAME="WheelGlide-universal-macos.zip"
             ARTIFACT_NAME="WheelGlide-universal-macos"
+            IS_TAG="0"
           fi
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "build_number=${DEFAULT_BUILD}" >> "${GITHUB_OUTPUT}"
+          echo "is_tag=${IS_TAG}" >> "${GITHUB_OUTPUT}"
           echo "archive_name=${ARCHIVE_NAME}" >> "${GITHUB_OUTPUT}"
           echo "artifact_name=${ARTIFACT_NAME}" >> "${GITHUB_OUTPUT}"
-          echo "Resolved VERSION=${VERSION}, ARCHIVE_NAME=${ARCHIVE_NAME}"
+          echo "Resolved VERSION=${VERSION}, BUILD_NUMBER=${DEFAULT_BUILD}, IS_TAG=${IS_TAG}, ARCHIVE_NAME=${ARCHIVE_NAME}"
 
       - name: Run SwiftPM unit tests (warnings as errors)
         run: |
@@ -59,13 +68,19 @@ jobs:
 
       - name: Build Universal macOS App Bundle (arm64 + x86_64)
         env:
-          WHEELGLIDE_VERSION: ${{ steps.meta.outputs.version }}
+          TAG_VERSION: ${{ steps.meta.outputs.version }}
+          IS_TAG: ${{ steps.meta.outputs.is_tag }}
         run: |
-          bash ./scripts/build_app.sh --universal
+          if [[ "${IS_TAG}" == "1" ]]; then
+            WHEELGLIDE_VERSION="${TAG_VERSION}" bash ./scripts/build_app.sh --universal
+          else
+            bash ./scripts/build_app.sh --universal
+          fi
 
       - name: Verify Universal architectures, version, deployment target, signature & zero /Users/ leak
         env:
           EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+          EXPECTED_BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
         run: |
           BIN_PATH="dist/WheelGlide.app/Contents/MacOS/WheelGlide"
           PLIST_PATH="dist/WheelGlide.app/Contents/Info.plist"
@@ -76,7 +91,15 @@ jobs:
           [[ "${ARCHS}" == *"x86_64"* ]] || { echo "Missing x86_64 slice!" >&2; exit 1; }
 
           vtool -show-build "${BIN_PATH}"
-          vtool -show-build "${BIN_PATH}" | grep -q "minos 14.0" || { echo "Expected minos 14.0!" >&2; exit 1; }
+          for SLICE in arm64 x86_64; do
+            echo "Checking LC_BUILD_VERSION minos for slice: ${SLICE}"
+            SLICE_BUILD_INFO="$(otool -arch "${SLICE}" -l "${BIN_PATH}" | grep -A4 "LC_BUILD_VERSION" || true)"
+            echo "${SLICE_BUILD_INFO}"
+            printf '%s\n' "${SLICE_BUILD_INFO}" | grep -q "minos 14.0" || {
+              echo "Expected minos 14.0 on ${SLICE} slice!" >&2
+              exit 1
+            }
+          done
 
           BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${PLIST_PATH}")"
           [[ "${BUNDLE_ID}" == "io.github.wheelglide.app" ]] || { echo "Unexpected CFBundleIdentifier: ${BUNDLE_ID}" >&2; exit 1; }
@@ -84,6 +107,13 @@ jobs:
           SHORT_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${PLIST_PATH}")"
           echo "Detected CFBundleShortVersionString: ${SHORT_VERSION}"
           [[ "${SHORT_VERSION}" == "${EXPECTED_VERSION}" ]] || { echo "Unexpected CFBundleShortVersionString: ${SHORT_VERSION} (expected ${EXPECTED_VERSION})" >&2; exit 1; }
+
+          BUNDLE_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "${PLIST_PATH}")"
+          echo "Detected CFBundleVersion: ${BUNDLE_BUILD}"
+          [[ "${BUNDLE_BUILD}" == "${EXPECTED_BUILD_NUMBER}" ]] || { echo "Unexpected CFBundleVersion: ${BUNDLE_BUILD} (expected ${EXPECTED_BUILD_NUMBER})" >&2; exit 1; }
+
+          MIN_SYS_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "${PLIST_PATH}")"
+          [[ "${MIN_SYS_VERSION}" == "14.0" ]] || { echo "Unexpected LSMinimumSystemVersion: ${MIN_SYS_VERSION} (expected 14.0)" >&2; exit 1; }
 
           plutil -lint "${PLIST_PATH}"
           codesign --verify --strict --verbose=2 "dist/WheelGlide.app"

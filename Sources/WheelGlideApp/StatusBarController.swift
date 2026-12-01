@@ -3,6 +3,16 @@ import Combine
 import Foundation
 import WheelGlideCore
 
+private final class PresetMenuActionPayload: NSObject {
+    let deviceKey: String
+    let presetID: String
+
+    init(deviceKey: String, presetID: String) {
+        self.deviceKey = deviceKey
+        self.presetID = presetID
+    }
+}
+
 @MainActor
 final class StatusBarController: NSObject, NSMenuDelegate {
     private let controller: ScrollEngineController
@@ -33,19 +43,42 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         rebuildMenu()
     }
 
+    private var effectiveRuntimeConfig: WheelGlideConfig {
+        controller.config.effectiveConfig(forDeviceKey: controller.activeDeviceKey)
+    }
+
+    /// 若当前生效的外接鼠标已开启独立覆盖，快捷菜单直接作用于该鼠标的覆盖项以确保所见即所得
+    private var activeCustomizedDeviceKey: String? {
+        guard !controller.isMultiMouseAmbiguous,
+              let key = controller.activeDeviceKey,
+              controller.config.deviceProfiles[key]?.hasAnyOverride == true
+        else {
+            return nil
+        }
+        return key
+    }
+
     private func observeControllerState() {
-        Publishers.CombineLatest4(
+        let primary = Publishers.CombineLatest4(
             controller.$config,
             controller.$isAccessibilityTrusted,
             controller.$isTapRunning,
             controller.$connectedMice
         )
-        .combineLatest(controller.$launchAtLoginStatus, controller.$conflictingApps)
-        .receive(on: RunLoop.main)
-        .sink { [weak self] _, _, _ in
-            self?.updateStatusBarAppearance()
-        }
-        .store(in: &cancellables)
+        let secondary = Publishers.CombineLatest4(
+            controller.$launchAtLoginStatus,
+            controller.$conflictingApps,
+            controller.$activeDeviceKey,
+            controller.$isMultiMouseAmbiguous
+        )
+
+        primary
+            .combineLatest(secondary)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _, _ in
+                self?.updateStatusBarAppearance()
+            }
+            .store(in: &cancellables)
     }
 
     private func updateStatusBarAppearance() {
@@ -67,7 +100,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             button.alphaValue = 1.0
             button.toolTip = L10n.format(
                 "menubar.tooltip.active",
-                MouseFormatting.modeCardTitle(for: controller.config.mode)
+                MouseFormatting.modeCardTitle(for: effectiveRuntimeConfig.mode)
             )
         } else if isEnabled && isTrusted && !isTapRunning {
             let asset = AppBrandAssets.statusBarIcon(
@@ -201,7 +234,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             statusMenu.addItem(conflictItem)
         }
 
-        // 3. 当前已接入外接鼠标摘要
+        // 3. 当前已接入外接鼠标摘要（支持二级子菜单一键套用预设 / 清除设备覆盖）
         if controller.connectedMice.isEmpty {
             let noMouseItem = NSMenuItem(
                 title: L10n.tr("menubar.mouse.none"),
@@ -213,22 +246,49 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             statusMenu.addItem(noMouseItem)
         } else {
             for mouse in controller.connectedMice {
-                let summary = MouseFormatting.menuSummary(for: mouse)
+                let baseSummary = MouseFormatting.menuSummary(for: mouse)
+                let isActive = (!controller.isMultiMouseAmbiguous && controller.activeDeviceKey == mouse.deviceKey)
+                let hasCustom = (controller.config.deviceProfiles[mouse.deviceKey]?.hasAnyOverride == true)
+
+                var displaySummary = isActive
+                    ? L10n.format("menubar.mouse.active_suffix", baseSummary)
+                    : baseSummary
+                if hasCustom {
+                    displaySummary += " · \(L10n.tr("menubar.mouse.custom_badge"))"
+                }
+
                 let mouseItem = NSMenuItem(
-                    title: L10n.format("menubar.mouse.item", summary),
+                    title: L10n.format("menubar.mouse.item", displaySummary),
                     action: nil,
                     keyEquivalent: ""
                 )
-                mouseItem.isEnabled = false
+                mouseItem.isEnabled = true
                 mouseItem.image = NSImage(systemSymbolName: "computermouse.fill", accessibilityDescription: nil)
+                mouseItem.submenu = buildMousePresetSubmenu(for: mouse)
                 statusMenu.addItem(mouseItem)
+            }
+
+            let distinctDeviceCount = Set(controller.connectedMice.map(\.deviceKey)).count
+            if controller.isMultiMouseAmbiguous
+                || (controller.config.pinnedDeviceKey?.isEmpty == false)
+                || distinctDeviceCount >= 2
+            {
+                let multiItem = buildMultiMousePinMenuItem()
+                statusMenu.addItem(multiItem)
             }
         }
 
         statusMenu.addItem(.separator())
 
-        // 4. 三种滚动模式快速单选
-        statusMenu.addItem(.sectionHeader(title: L10n.tr("menubar.section.mode")))
+        // 4. 三种滚动模式快速单选（联动当前生效设备或全局默认）
+        let effective = effectiveRuntimeConfig
+        if let customKey = activeCustomizedDeviceKey {
+            let mouseLabel = controller.connectedMice.first(where: { $0.deviceKey == customKey })?.productName ?? customKey
+            statusMenu.addItem(.sectionHeader(title: L10n.format("menubar.section.mode_device", mouseLabel)))
+        } else {
+            statusMenu.addItem(.sectionHeader(title: L10n.tr("menubar.section.mode")))
+        }
+
         for (index, mode) in ScrollMode.allCases.enumerated() {
             let item = NSMenuItem(
                 title: MouseFormatting.modeCardTitle(for: mode),
@@ -237,22 +297,33 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             )
             item.target = self
             item.tag = index
-            item.state = (controller.config.mode == mode) ? .on : .off
+            item.state = (effective.mode == mode) ? .on : .off
             item.toolTip = MouseFormatting.modeCardSubtitle(for: mode)
             statusMenu.addItem(item)
         }
 
         statusMenu.addItem(.separator())
 
-        // 5. 外接鼠标方向反转快捷开关
-        let invertItem = NSMenuItem(
-            title: L10n.tr("menubar.invert"),
-            action: #selector(toggleInvertDirection),
+        // 5. X / Y 双轴独立方向反转快捷开关
+        let invertVerticalItem = NSMenuItem(
+            title: L10n.tr("menubar.invert_vertical"),
+            action: #selector(toggleInvertVerticalDirection),
             keyEquivalent: ""
         )
-        invertItem.target = self
-        invertItem.state = controller.config.invertMouseScroll ? .on : .off
-        statusMenu.addItem(invertItem)
+        invertVerticalItem.target = self
+        invertVerticalItem.state = effective.invertMouseScroll ? .on : .off
+        statusMenu.addItem(invertVerticalItem)
+
+        let invertHorizontalItem = NSMenuItem(
+            title: L10n.tr("menubar.invert_horizontal"),
+            action: #selector(toggleInvertHorizontalDirection),
+            keyEquivalent: ""
+        )
+        invertHorizontalItem.target = self
+        invertHorizontalItem.state = effective.invertHorizontalScroll ? .on : .off
+        statusMenu.addItem(invertHorizontalItem)
+
+        statusMenu.addItem(.separator())
 
         // 6. 一键排除/恢复当前活跃应用
         if let targetApp = appTracker.resolveTargetExternalApp(
@@ -328,6 +399,127 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         statusMenu.addItem(quitItem)
     }
 
+    private func buildMousePresetSubmenu(for mouse: ConnectedMouseInfo) -> NSMenu {
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+
+        let key = mouse.deviceKey
+        let override = controller.config.deviceProfiles[key]
+        let hasCustom = (override?.hasAnyOverride == true)
+        let isReceiver = mouse.isWirelessReceiver || MousePresetCatalog.isUSBWirelessReceiver(mouse)
+
+        let idItem = NSMenuItem(
+            title: L10n.format("menubar.mouse.submenu.device_id", key),
+            action: nil,
+            keyEquivalent: ""
+        )
+        idItem.isEnabled = false
+        submenu.addItem(idItem)
+
+        if isReceiver {
+            let receiverHint = NSMenuItem(
+                title: L10n.tr("menubar.mouse.submenu.receiver_hint"),
+                action: nil,
+                keyEquivalent: ""
+            )
+            receiverHint.isEnabled = false
+            submenu.addItem(receiverHint)
+        } else if let recommended = MousePresetCatalog.recommendedPreset(for: mouse) {
+            let recItem = NSMenuItem(
+                title: L10n.format("menubar.mouse.submenu.recommended", L10n.presetDisplayName(for: recommended)),
+                action: #selector(applyPresetFromSubmenu(_:)),
+                keyEquivalent: ""
+            )
+            recItem.target = self
+            recItem.representedObject = PresetMenuActionPayload(deviceKey: key, presetID: recommended.id)
+            recItem.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
+            submenu.addItem(recItem)
+        }
+
+        submenu.addItem(.separator())
+        submenu.addItem(.sectionHeader(title: L10n.tr("menubar.mouse.submenu.presets_header")))
+
+        for preset in MousePresetCatalog.allPresets {
+            let item = NSMenuItem(
+                title: L10n.presetDisplayName(for: preset),
+                action: #selector(applyPresetFromSubmenu(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = PresetMenuActionPayload(deviceKey: key, presetID: preset.id)
+            item.state = (override?.presetID == preset.id) ? .on : .off
+            item.toolTip = L10n.presetSummary(for: preset)
+            submenu.addItem(item)
+        }
+
+        if hasCustom {
+            submenu.addItem(.separator())
+            let clearItem = NSMenuItem(
+                title: L10n.tr("menubar.mouse.submenu.clear_override"),
+                action: #selector(clearDeviceOverrideFromSubmenu(_:)),
+                keyEquivalent: ""
+            )
+            clearItem.target = self
+            clearItem.representedObject = key
+            submenu.addItem(clearItem)
+        }
+
+        return submenu
+    }
+
+    private func buildMultiMousePinMenuItem() -> NSMenuItem {
+        let pinnedKey = controller.config.pinnedDeviceKey
+        let title: String
+        if controller.isMultiMouseAmbiguous {
+            title = L10n.tr("menubar.multimouse.ambiguous_alert")
+        } else if let pinnedKey, !pinnedKey.isEmpty {
+            if let connectedPinned = controller.connectedMice.first(where: { $0.deviceKey == pinnedKey }) {
+                title = L10n.format("menubar.multimouse.menu_title", connectedPinned.productName)
+            } else {
+                let offlineText = L10n.format("settings.profile.offline_fmt", pinnedKey)
+                title = L10n.format("menubar.multimouse.menu_title", offlineText)
+            }
+        } else {
+            title = L10n.format("menubar.multimouse.menu_title", L10n.tr("settings.profile.global_short"))
+        }
+
+        let parentItem = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        parentItem.isEnabled = true
+
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+
+        let autoItem = NSMenuItem(
+            title: L10n.tr("menubar.multimouse.auto"),
+            action: #selector(selectPinnedDeviceFromMenu(_:)),
+            keyEquivalent: ""
+        )
+        autoItem.target = self
+        autoItem.representedObject = nil
+        autoItem.state = (pinnedKey == nil || pinnedKey?.isEmpty == true) ? .on : .off
+        submenu.addItem(autoItem)
+
+        submenu.addItem(.separator())
+
+        var seenKeys = Set<String>()
+        for mouse in controller.connectedMice {
+            let key = mouse.deviceKey
+            guard seenKeys.insert(key).inserted else { continue }
+            let item = NSMenuItem(
+                title: MouseFormatting.deviceTitle(for: mouse),
+                action: #selector(selectPinnedDeviceFromMenu(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = key
+            item.state = (pinnedKey == key) ? .on : .off
+            submenu.addItem(item)
+        }
+
+        parentItem.submenu = submenu
+        return parentItem
+    }
+
     @objc private func toggleMasterEnabled() {
         let next = !controller.config.isEnabled
         controller.config.isEnabled = next
@@ -360,12 +552,62 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     @objc private func selectScrollMode(_ sender: NSMenuItem) {
         let allModes = ScrollMode.allCases
         guard sender.tag >= 0, sender.tag < allModes.count else { return }
-        controller.config.mode = allModes[sender.tag]
+        let selectedMode = allModes[sender.tag]
+        if let customKey = activeCustomizedDeviceKey {
+            var override = controller.config.deviceProfiles[customKey] ?? DeviceProfileOverride()
+            override.mode = selectedMode
+            controller.updateDeviceOverride(override, forDeviceKey: customKey)
+        } else {
+            controller.config.mode = selectedMode
+        }
         updateStatusBarAppearance()
     }
 
-    @objc private func toggleInvertDirection() {
-        controller.config.invertMouseScroll.toggle()
+    @objc private func toggleInvertVerticalDirection() {
+        let next = !effectiveRuntimeConfig.invertMouseScroll
+        if let customKey = activeCustomizedDeviceKey {
+            var override = controller.config.deviceProfiles[customKey] ?? DeviceProfileOverride()
+            override.invertMouseScroll = next
+            controller.updateDeviceOverride(override, forDeviceKey: customKey)
+        } else {
+            controller.config.invertMouseScroll = next
+        }
+    }
+
+    @objc private func toggleInvertHorizontalDirection() {
+        let next = !effectiveRuntimeConfig.invertHorizontalScroll
+        if let customKey = activeCustomizedDeviceKey {
+            var override = controller.config.deviceProfiles[customKey] ?? DeviceProfileOverride()
+            override.invertHorizontalScroll = next
+            controller.updateDeviceOverride(override, forDeviceKey: customKey)
+        } else {
+            controller.config.invertHorizontalScroll = next
+        }
+    }
+
+    @objc private func applyPresetFromSubmenu(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? PresetMenuActionPayload,
+              let preset = MousePresetCatalog.allPresets.first(where: { $0.id == payload.presetID })
+        else {
+            return
+        }
+        controller.applyPreset(preset, forDeviceKey: payload.deviceKey)
+        updateStatusBarAppearance()
+    }
+
+    @objc private func clearDeviceOverrideFromSubmenu(_ sender: NSMenuItem) {
+        guard let deviceKey = sender.representedObject as? String else { return }
+        controller.updateDeviceOverride(nil, forDeviceKey: deviceKey)
+        updateStatusBarAppearance()
+    }
+
+    @objc private func selectPinnedDeviceFromMenu(_ sender: NSMenuItem) {
+        if let key = sender.representedObject as? String, !key.isEmpty {
+            controller.config.pinnedDeviceKey = key
+        } else {
+            controller.config.pinnedDeviceKey = nil
+        }
+        updateStatusBarAppearance()
     }
 
     @objc private func toggleExcludeTargetApp(_ sender: NSMenuItem) {

@@ -10,8 +10,8 @@ Options:
   --help, -h      Show this help message and exit
 
 Environment Variables:
-  WHEELGLIDE_VERSION       CFBundleShortVersionString (default: 1.0.0; alias: APP_VERSION)
-  WHEELGLIDE_BUILD_NUMBER  CFBundleVersion (default: 1; alias: BUILD_NUMBER)
+  WHEELGLIDE_VERSION       CFBundleShortVersionString (default: 1.1.0; alias: APP_VERSION)
+  WHEELGLIDE_BUILD_NUMBER  CFBundleVersion (default: 2; alias: BUILD_NUMBER)
   WHEELGLIDE_BUNDLE_ID     CFBundleIdentifier (default: io.github.wheelglide.app; alias: BUNDLE_ID)
   WHEELGLIDE_DISPLAY_NAME  Custom display name override (default: WheelGlide; alias: APP_DISPLAY_NAME)
   WHEELGLIDE_SCRATCH_PATH  SwiftPM scratch build directory (default: <repo>/.build; alias: SCRATCH_PATH)
@@ -47,9 +47,9 @@ DIST_DIR="${WHEELGLIDE_DIST_DIR:-${DIST_DIR:-${PROJECT_ROOT}/dist}}"
 EXECUTABLE_NAME="WheelGlide"
 APP_NAME="${WHEELGLIDE_APP_NAME:-${APP_NAME:-WheelGlide}}"
 BUNDLE_ID="${WHEELGLIDE_BUNDLE_ID:-${BUNDLE_ID:-io.github.wheelglide.app}}"
-RAW_APP_VERSION="${WHEELGLIDE_VERSION:-${APP_VERSION:-1.0.0}}"
+RAW_APP_VERSION="${WHEELGLIDE_VERSION:-${APP_VERSION:-1.1.0}}"
 APP_VERSION="${RAW_APP_VERSION#v}"
-BUILD_NUMBER="${WHEELGLIDE_BUILD_NUMBER:-${BUILD_NUMBER:-1}}"
+BUILD_NUMBER="${WHEELGLIDE_BUILD_NUMBER:-${BUILD_NUMBER:-2}}"
 CUSTOM_DISPLAY_NAME="${WHEELGLIDE_DISPLAY_NAME:-${APP_DISPLAY_NAME:-}}"
 EFFECTIVE_DISPLAY_NAME="${CUSTOM_DISPLAY_NAME:-WheelGlide}"
 MIN_MACOS_VERSION="${WHEELGLIDE_MIN_MACOS_VERSION:-${MIN_MACOS_VERSION:-14.0}}"

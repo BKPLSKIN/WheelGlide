@@ -22,9 +22,10 @@ public enum HIDDeviceDetector {
         vendorID: Int,
         productID: Int,
         isBuiltIn: Bool,
-        supportsGestureScrolling: Bool
+        supportsGestureScrolling: Bool,
+        hasScrollWheelCapability: Bool = true
     ) -> Bool {
-        if isBuiltIn || supportsGestureScrolling {
+        if isBuiltIn || supportsGestureScrolling || !hasScrollWheelCapability {
             return false
         }
         if vendorID == appleUSBVendorID || vendorID == appleBluetoothVendorID {
@@ -44,17 +45,30 @@ public enum HIDDeviceDetector {
         {
             return false
         }
+        // 滤除 QMK / VIA / 机械键盘暴露的纯键盘复合 GD/Mouse 空壳，避免误算为第 2 只外接鼠标
+        if lowerName.contains("keyboard")
+            && !lowerName.contains("mouse")
+            && !lowerName.contains("trackball")
+            && !lowerName.contains("receiver")
+            && !lowerName.contains("combo")
+        {
+            return false
+        }
         return true
+    }
+
+    /// 构造统一的 HID 匹配条件：覆盖主用途为 Mouse 及复合设备子用法包含 Mouse 的外接硬件（零 IOHIDDeviceOpen）
+    public static var mouseDeviceMatchingDictionary: [String: Any] {
+        [
+            kIOHIDDeviceUsagePageKey as String: kHIDPage_GenericDesktop,
+            kIOHIDDeviceUsageKey as String: kHIDUsage_GD_Mouse
+        ]
     }
 
     /// 只读枚举当前已连接的所有外接滚轮鼠标（无需打开独占 HID 句柄、零 TCC 输入监控弹窗）
     public static func connectedExternalMice() -> [ConnectedMouseInfo] {
         let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        let mouseMatching: [String: Any] = [
-            kIOHIDPrimaryUsagePageKey as String: kHIDPage_GenericDesktop,
-            kIOHIDPrimaryUsageKey as String: kHIDUsage_GD_Mouse
-        ]
-        IOHIDManagerSetDeviceMatching(manager, mouseMatching as CFDictionary)
+        IOHIDManagerSetDeviceMatching(manager, mouseDeviceMatchingDictionary as CFDictionary)
 
         guard let deviceSet = IOHIDManagerCopyDevices(manager) else {
             return []
@@ -84,6 +98,12 @@ public enum HIDDeviceDetector {
             let service = IOHIDDeviceGetService(device)
             let gestureScrolling = boolRegistryProperty(service: service, key: "SupportsGestureScrolling")
                 || boolRegistryProperty(service: service, key: "MT Built-In")
+            let hasScrollWheel = resolveHasScrollWheelCapability(
+                device: device,
+                service: service,
+                vendorID: vendorID,
+                productID: productID
+            )
 
             guard shouldIncludeDevice(
                 productName: productName,
@@ -91,7 +111,8 @@ public enum HIDDeviceDetector {
                 vendorID: vendorID,
                 productID: productID,
                 isBuiltIn: builtIn,
-                supportsGestureScrolling: gestureScrolling
+                supportsGestureScrolling: gestureScrolling,
+                hasScrollWheelCapability: hasScrollWheel
             ) else {
                 continue
             }
@@ -222,6 +243,52 @@ public enum HIDDeviceDetector {
         }
         return 3
     }
+
+    /// 零 `IOHIDDeviceOpen` 只读核验 HID 设备是否具备垂直/水平滚轮能力（排除 QMK MacroPad 等仅带指针/鼠标键的无滚轮空壳）
+    private static func resolveHasScrollWheelCapability(
+        device: IOHIDDevice,
+        service: io_service_t,
+        vendorID: Int,
+        productID: Int
+    ) -> Bool {
+        if let knownPids = MousePresetCatalog.knownWirelessReceiverPIDsByVendor[vendorID],
+           knownPids.contains(productID)
+        {
+            return true
+        }
+        if intRegistryProperty(service: service, key: "HIDScrollResolutionY") != nil
+            || intRegistryProperty(service: service, key: "HIDScrollResolutionX") != nil
+            || intRegistryProperty(service: service, key: "ScrollResolution") != nil
+        {
+            return true
+        }
+
+        guard let allElements = IOHIDDeviceCopyMatchingElements(
+            device,
+            nil,
+            IOOptionBits(kIOHIDOptionsTypeNone)
+        ) else {
+            return true
+        }
+        let count = CFArrayGetCount(allElements)
+        guard count > 0 else {
+            return true
+        }
+
+        for idx in 0..<count {
+            guard let rawElem = CFArrayGetValueAtIndex(allElements, idx) else { continue }
+            let element = Unmanaged<IOHIDElement>.fromOpaque(rawElem).takeUnretainedValue()
+            let page = Int(IOHIDElementGetUsagePage(element))
+            let usage = Int(IOHIDElementGetUsage(element))
+            if page == kHIDPage_GenericDesktop && (usage == kHIDUsage_GD_Wheel || usage == kHIDUsage_GD_Z) {
+                return true
+            }
+            if page == kHIDPage_Consumer && usage == kHIDUsage_Csmr_ACPan {
+                return true
+            }
+        }
+        return false
+    }
 }
 
 // MARK: - HID 外接鼠标热插拔监听器（主线程隔离 + 多接口插拔合并防抖）
@@ -239,11 +306,7 @@ public final class HIDHotplugMonitor {
     public func startOnMainRunLoop() {
         guard manager == nil else { return }
         let hidManager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        let mouseMatching: [String: Any] = [
-            kIOHIDPrimaryUsagePageKey as String: kHIDPage_GenericDesktop,
-            kIOHIDPrimaryUsageKey as String: kHIDUsage_GD_Mouse
-        ]
-        IOHIDManagerSetDeviceMatching(hidManager, mouseMatching as CFDictionary)
+        IOHIDManagerSetDeviceMatching(hidManager, HIDDeviceDetector.mouseDeviceMatchingDictionary as CFDictionary)
 
         let context = Unmanaged.passUnretained(self).toOpaque()
         let callback: IOHIDDeviceCallback = { contextPtr, _, _, _ in

@@ -1,8 +1,17 @@
 /* Application Identity & CLI */
 "app.display_name" = "WheelGlide";
 "cli.json_error" = "Error: Failed to serialize diagnostics report to JSON.\n";
+"cli.lock_error" = "Error: Unable to acquire single-instance lock (errno %d).\n";
 "cli.unknown_flags" = "Unknown command-line option(s): %@\nRun with --help to see supported options.\n";
-"cli.help_text" = "WheelGlide — Native macOS Mouse Wheel Smoothing & Independent Inversion\n\nUsage:\n  %@ [options]\n\nOptions:\n  (no arguments)           Launch menu bar resident app (no Dock icon; opens Settings if already running)\n  --open-settings          Launch menu bar app and immediately open Preferences & Live Monitor\n  --prompt-accessibility   Launch or notify resident instance to request Accessibility permission\n  --diagnose               Print hardware, installation, login item, permission & scroll config report (redacted by default)\n  --status                 Alias for --diagnose\n  --json                   Print structured diagnostics report as formatted JSON (redacted by default)\n  --full                   Include unredacted file paths and instance identifiers with --diagnose / --status / --json\n  --help, -h               Show this help message and exit";
+"cli.trace.starting" = "Recording %.1fs redacted scroll trace… Roll your mouse wheel now.\n";
+"cli.trace.saved" = "Saved redacted diagnostic trace to: %@\n";
+"cli.trace.error_busy" = "Error: Another diagnostic trace recording is already in progress. Wait a moment and retry.\n";
+"cli.trace.error_untrusted" = "Error: Accessibility permission is required to capture scroll trace events. Grant access in System Settings → Privacy & Security → Accessibility first.\n";
+"cli.trace.error_paused" = "Error: WheelGlide is currently paused or its event tap is inactive. Enable WheelGlide first, then retry.\n";
+"cli.trace.error_timeout" = "Error: Timed out or failed while capturing diagnostic scroll trace.\n";
+"cli.trace.error_invalid_arg" = "Error: Invalid or missing argument value for %@.\n";
+"cli.trace.error_write" = "Error: Failed to write diagnostic trace file: %@\n";
+"cli.help_text" = "WheelGlide — Native macOS Mouse Wheel Smoothing & Independent Inversion\n\nUsage:\n  %@ [options]\n\nOptions:\n  (no arguments)           Launch menu bar resident app (no Dock icon; opens Settings if already running)\n  --open-settings          Launch menu bar app and immediately open Preferences & Live Monitor\n  --prompt-accessibility   Launch or notify resident instance to request Accessibility permission\n  --diagnose               Print hardware, installation, login item, permission & scroll config report (redacted by default)\n  --status                 Alias for --diagnose\n  --json                   Print structured diagnostics report as formatted JSON (redacted by default)\n  --full                   Include unredacted file paths and instance identifiers with --diagnose / --status / --json\n  --record-trace           Record a 3-second zero-PII scroll event trace and print JSON to stdout\n  --duration <seconds>     Trace recording duration in seconds for --record-trace (0.5–10.0, default: 3.0)\n  --output, -o <file>      Write --record-trace JSON output to <file> instead of stdout\n  --help, -h               Show this help message and exit";
 
 /* Scroll Modes & Speed Presets */
 "mode.linear.title" = "Crisp Steps";
@@ -50,8 +59,22 @@
 
 "menubar.mouse.none" = "External Mouse: None Detected (Trackpad Passed Through)";
 "menubar.mouse.item" = "External Mouse: %@";
+"menubar.mouse.active_suffix" = "%@ · Active";
+"menubar.mouse.custom_badge" = "Custom Profile";
+"menubar.mouse.receiver_badge" = "USB Receiver";
+"menubar.mouse.submenu.device_id" = "Device ID: %@";
+"menubar.mouse.submenu.receiver_hint" = "USB Receiver: Pick MX Master / Logitech G preset manually";
+"menubar.mouse.submenu.recommended" = "Recommended Preset: %@";
+"menubar.mouse.submenu.presets_header" = "Apply Vendor Preset";
+"menubar.mouse.submenu.clear_override" = "Clear Device Override (Follow Global)";
+"menubar.multimouse.menu_title" = "Active Mouse Profile: %@";
+"menubar.multimouse.ambiguous_alert" = "⚠️ Multiple Mice Connected — Pin Active Profile";
+"menubar.multimouse.auto" = "Auto-Detect (Fallback to Global When Ambiguous)";
 "menubar.section.mode" = "Scroll Mode";
+"menubar.section.mode_device" = "Scroll Mode (%@)";
 "menubar.invert" = "Invert External Mouse Wheel (Keep Trackpad Natural)";
+"menubar.invert_vertical" = "Invert Vertical Scroll (Keep Trackpad Natural)";
+"menubar.invert_horizontal" = "Invert Horizontal Thumbwheel";
 "menubar.exclude.resume_in" = "Resume WheelGlide in “%@”";
 "menubar.exclude.exclude_app" = "Exclude Current App “%@”";
 "menubar.exclude.none" = "Exclude Current App (No Active External App)";
@@ -112,11 +135,52 @@
 "settings.devices.external_transport" = "External";
 "settings.devices.buttons_fmt" = "%d Buttons";
 "settings.devices.polling_fmt" = "%d Hz Polling";
+"settings.devices.active_badge" = "Active";
+"settings.devices.custom_badge" = "Custom Profile";
+"settings.devices.receiver_badge" = "Receiver";
+"settings.devices.configure_button" = "Configure";
+"settings.devices.editing_button" = "Editing";
+"settings.devices.presets_menu" = "Presets";
+"settings.devices.recommended_fmt" = "Recommended: %@";
+"settings.devices.apply_recommended" = "Apply Preset";
+"settings.devices.applied_preset_fmt" = "Preset: %@";
+"settings.devices.applied_preset_custom_fmt" = "Preset: %@ (Customized)";
+"settings.devices.receiver_hint" = "Connected via USB wireless receiver (Bolt / Unifying): macOS exposes the receiver ID without invasive HID channel opening. You can manually pick MX Master or Logitech G from Presets.";
+
+/* Multi-Mouse Pinning & Per-Device Profile Scope */
+"settings.multimouse.ambiguous_title" = "Multiple External Mice with Different Profiles Detected";
+"settings.multimouse.ambiguous_body" = "macOS scroll events do not carry per-device hardware IDs without Input Monitoring privileges. WheelGlide is safely using Global Default — select a mouse below to pin its profile while multiple mice stay connected.";
+"settings.multimouse.multi_connected_title" = "Multiple External Mice Connected";
+"settings.multimouse.multi_connected_body" = "All connected mice currently share matching scroll settings. You can pin a specific mouse below if you want to customize it independently.";
+"settings.multimouse.pinned_title" = "Active Profile Pinned to Specific Mouse";
+"settings.multimouse.pinned_body" = "Scroll physics currently use the pinned device profile below whenever that mouse is connected.";
+"settings.multimouse.picker_label" = "Active Profile";
+"settings.multimouse.auto_option" = "Automatic (Single-Mouse Match)";
+"settings.multimouse.reset_auto" = "Switch to Auto";
+
+"settings.profile.target_label" = "Profile Target";
+"settings.profile.global_default" = "Global Default (All Uncustomized Mice)";
+"settings.profile.global_short" = "Global Default";
+"settings.profile.offline_fmt" = "Saved Device (%@ · Disconnected)";
+"settings.profile.badge_custom" = "Custom Profile";
+"settings.profile.badge_inheriting" = "Following Global";
+"settings.profile.clear_override" = "Clear Device Override (Follow Global)";
+"settings.profile.clear_override_short" = "Follow Global";
+"settings.profile.vendor_presets" = "Vendor Presets";
+"settings.profile.vendor_presets_apply_global" = "Apply Preset to Global Default";
+"settings.profile.vendor_presets_apply_device" = "Apply Preset to Selected Mouse";
+"settings.profile.scope_hint_global" = "Editing Global Default settings shared by any external mouse without a per-device override.";
+"settings.profile.scope_hint_device_custom" = "Editing independent profile for %@ — overrides Global Default when this mouse is active.";
+"settings.profile.scope_hint_device_inherit" = "%@ currently follows Global Default. Adjusting any control or preset below creates an independent profile for it.";
 
 /* Direction & Feel Section */
 "settings.feel.section_title" = "Scroll Direction & Physics";
 "settings.feel.invert_title" = "Invert External Mouse Scroll Direction";
 "settings.feel.invert_subtitle" = "Pull wheel down = scroll page down; built-in trackpad & Magic Mouse natural scrolling stay untouched";
+"settings.feel.invert_vertical_title" = "Invert Vertical Scroll";
+"settings.feel.invert_vertical_subtitle" = "Pull wheel down = scroll page down; Shift + vertical wheel horizontal pan follows this direction, while built-in trackpad natural scrolling stays untouched";
+"settings.feel.invert_horizontal_title" = "Invert Horizontal Thumbwheel";
+"settings.feel.invert_horizontal_subtitle" = "Off by default; independently flips physical horizontal wheels and thumbwheels (such as Logitech MX Master)";
 "settings.feel.mode_heading" = "Smooth Scroll Mode";
 "settings.feel.speed_preset" = "Base Speed Preset";
 "settings.feel.step_multiplier" = "Step Size Multiplier";
@@ -124,6 +188,8 @@
 "settings.feel.advanced_heading" = "Fine-Tuning";
 "settings.feel.precise_title" = "Precise Low-Speed Ticks";
 "settings.feel.precise_subtitle" = "Reduces displacement on single slow wheel notches for line-by-line code and text positioning";
+"settings.feel.freespin_adaptive_title" = "Free-Spin Adaptive Damping (MagSpeed Anti-Double-Inertia)";
+"settings.feel.freespin_adaptive_subtitle" = "Automatically tightens coasting tails during sustained high-speed free-spin (e.g. Logitech MagSpeed) and stops cleanly on finger catch, while keeping 3–6 notch flicks fluid";
 "settings.feel.flywheel_title" = "Rapid-Spin Momentum Boost";
 "settings.feel.flywheel_subtitle" = "Applies bounded momentum gain on fast consecutive spins (up to 3.0x, capped at 2.5× viewport; keep off for free-spinning wheels)";
 "settings.feel.reverse_stop_title" = "Instant Stop on Reverse Notch";
@@ -172,4 +238,22 @@
 "telemetry.delta.excluded_xy" = "raw (%@, %@) -> Bypassed";
 "telemetry.delta.excluded_y" = "raw %@ -> Bypassed";
 "telemetry.delta.processed_x" = "H-raw %@ -> %@";
+"telemetry.delta.processed_xy" = "V:%@ H:%@ -> V:%@ H:%@";
 "telemetry.delta.processed_y" = "raw %@ -> %@";
+
+/* Diagnostic Trace Recording */
+"telemetry.trace.section_title" = "Diagnostic Event Trace";
+"telemetry.trace.record_button" = "Record 3s Diagnostic Trace";
+"telemetry.trace.re_record_button" = "Re-record";
+"telemetry.trace.recording_status_fmt" = "Recording trace… %.1fs left";
+"telemetry.trace.recording_hint" = "Roll your mouse wheel or thumbwheel now to capture timing and phase behavior.";
+"telemetry.trace.stop_early" = "Stop Early";
+"telemetry.trace.ready_fmt" = "Redacted trace ready (%@)";
+"telemetry.trace.copy_json" = "Copy Redacted JSON (for GitHub Issue)";
+"telemetry.trace.copied_feedback" = "Copied Redacted JSON!";
+"telemetry.trace.save_json" = "Save .json File…";
+"telemetry.trace.privacy_note" = "100% zero-PII JSON: contains no file paths, usernames, app names, or window/cursor privacy data.";
+"telemetry.trace.inactive_hint" = "Enable WheelGlide and grant Accessibility permission first to record live wheel traces.";
+"telemetry.trace.save_panel_title" = "Save Redacted Diagnostic Trace";
+"telemetry.trace.save_panel_message" = "Export zero-PII scroll event trace JSON for bug reports or deterministic replay";
+"telemetry.trace.save_error_fmt" = "Failed to save file: %@";

@@ -2,15 +2,24 @@
 
 English | [简体中文](README.zh-CN.md)
 
-**Zero-trackpad-conflict, narrow-event-tap (8KHz-safe), phase-verified discrete mouse wheel smoothing & independent direction inversion for macOS 14+ — powered by a reusable `WheelGlideCore` SwiftPM library.**
+**Zero-trackpad-conflict, narrow-event-tap (8KHz-safe), phase-verified dual-axis mouse wheel smoothing, independent X/Y inversion & per-device presets for macOS 14+ — powered by a reusable `WheelGlideCore` SwiftPM library.**
 
-`WheelGlide` solves the classic daily friction on macOS when alternating between an Apple built-in trackpad (or Magic Mouse) and an external discrete-wheel USB/2.4GHz/Bluetooth mouse:
+`WheelGlide` solves the classic daily friction on macOS when alternating between an Apple built-in trackpad (or Magic Mouse) and external discrete-wheel USB/2.4GHz/Bluetooth mice:
 
-- **Zero-Conflict Independent Direction Inversion**: Keep macOS **Natural Scrolling** enabled for your built-in trackpad and Magic Mouse while flipping only discrete external mouse wheels (`pull wheel down = page scrolls down`). Switching hands mid-coast immediately seals active synthetic scroll phases so momentum never bleeds across devices.
-- **8000Hz Polling-Safe Narrow `CGEventTap`**: Subscribes strictly to `.scrollWheel` and optional mouse side buttons (`otherMouseDown` / `otherMouseUp`) — **never** `mouseMoved` or `leftMouseDragged`. High-polling wireless gaming mice (1000Hz–8000Hz) incur zero pointer/drag callback overhead, and the dedicated interactive RunLoop frame timer sleeps completely whenever no scroll animation is active.
-- **Verifiable Phase Protocol & Dual-Axis Sub-Pixel Conservation**: Pure value-type state machine (`ScrollStateMachine`) with injected monotonic clocks, verified by deterministic unit tests guarding exact pixel conservation (`SubPixelAccumulator`) and balanced `CGScrollPhase` / `CGMomentumScrollPhase` lifecycles across mode switches, app exclusions, sleep/wake, and tap recovery.
-- **First-Principles Kinematics ([`docs/PHYSICS_MODEL.md`](docs/PHYSICS_MODEL.md))**: Uses hardware `CGEvent.timestamp` EWMA tick-rate estimation (with BLE burst interval clamping), a Michaelis-Menten saturating step curve, and analytical viscous exponential decay ($x(t) = D \frac{1 - e^{-t/\tau}}{1 - e^{-T/\tau}}$) with a `2.5×` viewport travel ceiling to prevent free-spinning wheel runaway.
-- **Reusable `WheelGlideCore` Library + Built-In CLI Diagnostics**: Clean separation between the `WheelGlideCore` SwiftPM library and the lightweight AppKit/SwiftUI menu bar app (`WheelGlideApp`), complete with bilingual UI (`en` / `zh-Hans`), live rate-limited telemetry, conflict detection, and privacy-redacted CLI diagnostics (`--diagnose`, `--json`).
+- **Independent X / Y Dual-Axis Inversion (Zero Trackpad Conflict)**: Keep macOS **Natural Scrolling** enabled for your built-in trackpad and Magic Mouse while independently configuring **Vertical Wheel Inversion** (`Shift + Vertical Wheel` horizontal pan follows your vertical wheel sense) and **Horizontal Thumbwheel Inversion** (off by default for Logitech MX Master thumbwheels). Switching hands mid-coast immediately seals active synthetic scroll phases so momentum never bleeds across devices.
+- **Zero-Privilege Per-Device (`VID:PID`) Profiles & Vendor Presets (`v1.1`)**: Customize scroll mode, speed, step multiplier, and physics per external mouse (`vvvv:pppp`) or apply built-in presets for **Logitech MX Master / MX Anywhere / Logitech G**, **Razer**, **Keychron**, and **Trackballs** — all without invasive Input Monitoring permissions or `IOHIDDeviceOpen`. When multiple mice with differing profiles are connected simultaneously, `WheelGlide` safely falls back to Global Default and offers one-click profile pinning.
+- **MagSpeed Free-Spin Adaptive Damping (`v1.1`)**: Cluster-debounced tick-rate detection distinguishes 3–6 notch ratchet flicks from sustained high-speed free-spinning wheels (such as Logitech MagSpeed), dynamically tightening viscous tails and catching finger stops in `<50ms` to eliminate double-inertia overshoot.
+- **8000Hz Polling-Safe Narrow `CGEventTap` + Frame Gate Coalescing**: Subscribes strictly to `.scrollWheel` and optional mouse side buttons (`otherMouseDown` / `otherMouseUp`) — **never** `mouseMoved` or `leftMouseDragged`. High-polling wireless gaming mice (1000Hz–8000Hz) incur zero pointer/drag callback overhead, sub-half-frame wheel bursts coalesce cleanly into display-rate 2D frames, and the frame timer sleeps completely whenever idle.
+- **Zero-PII 3-Second Diagnostic Trace Recorder & Deterministic Replay (`v1.1`)**: Capture a 3-second scroll/phase trace from the Live Monitor UI (one-click copy for GitHub Issues or `.json` export) or via `--record-trace` in CLI using a preallocated zero-allocation ring buffer — guaranteed free of file paths, usernames, app names, cursor coordinates, or serial numbers, and verifiable with `ScrollTraceReplayer`.
+
+---
+
+## What's New in `v1.1.0`
+
+1. **True Dual-Axis State Machine & Independent Polarity**: Dedicated vertical (`Axis1`) and horizontal (`Axis2`) animation channels, velocity analyzers, and sub-pixel accumulators; single-axis reverse notch stop without killing orthogonal motion; `catchOtherAxis` cross-axis momentum re-entry (preventing Chromium Mac scroll-rail lockups).
+2. **Per-Device Profiles & Vendor Preset Catalog**: Seamless **Profile Target** switcher (`Global Default` vs connected `vvvv:pppp` mice) in Preferences and the menu bar, automatic preset recommendations, receiver guidance for Logi Bolt / Unifying dongles, and multi-mouse pinning.
+3. **Free-Spin Adaptive Short Damping**: Smooth geometric curve compression for MagSpeed / free-spinning wheels with finger-catch rapid settling (`<50ms`), while keeping everyday 3–6 notch flicks on full fluid damping curves.
+4. **3s Redacted Diagnostic Trace Export**: UI & IPC-backed CLI trace recording (`--record-trace`) plus `ScrollTraceReplayer` invariant verification.
 
 ---
 
@@ -19,11 +28,11 @@ English | [简体中文](README.zh-CN.md)
 | Device / Scenario | Support Status | Behavior & Notes |
 | :--- | :--- | :--- |
 | **USB / 2.4GHz External Mice (125Hz – 8000Hz)** | **Full Support** | Discrete wheel ticks are smoothed and/or inverted; pointer motion is never tapped. |
-| **Bluetooth LE Mice (90Hz – 125Hz)** | **Full Support** | Uses hardware event timestamps with an `8ms` burst floor so queued BLE packets do not falsely trigger high-speed acceleration. |
+| **Bluetooth LE Mice (90Hz – 125Hz)** | **Full Support** | Cluster-debounced hardware event timestamps prevent queued BLE packets from falsely triggering high-speed acceleration or free-spin mode. |
 | **Built-in Trackpad & Apple Magic Mouse** | **Native Pass-Through** | Continuous phase-bearing events pass through untouched with native macOS gestures, rubber-banding, and pinch-to-zoom intact. |
-| **Logitech MX Master Series (Free-Spin + Thumb Wheel)** | **Supported (See Note)** | Independent X/Y dual-axis channels + `2.5×` viewport cap (`Rapid-Spin Momentum Boost` defaults to off). **If Logi Options+ is installed, disable “Smooth Scrolling” in Options+** (see [Third-Party Coexistence](#third-party-tool-coexistence)). |
-| **Multi-Button Trackballs (Diagonal Discrete Ticks)** | **Full Support** | Dual-axis `isContinuous == 0` line/point/fixed-point events are classified as discrete mouse input rather than trackpad gestures. |
-| **Per-Device VID/PID Profiles & Arbitrary Key Remapping** | **Out of Scope** | `WheelGlide` focuses strictly on global external wheel physics, modifiers, and verified app back/forward side buttons. |
+| **Logitech MX Master / Anywhere Series (MagSpeed + Thumbwheel)** | **Full Support (See Note)** | Independent thumbwheel inversion + **Free-Spin Adaptive Damping** + one-click MX presets. For USB Bolt/Unifying receivers, pick the MX preset manually from the Presets menu. **If Logi Options+ is installed, disable “Smooth Scrolling” in Options+** (see [Third-Party Coexistence](#third-party-tool-coexistence)). |
+| **Multi-Button Trackballs (Diagonal Discrete Ticks)** | **Full Support** | Dual-axis `isContinuous == 0` events use independent X/Y channels; trackball presets disable free-spin adaptive damping to avoid scroll-ring false positives. |
+| **Per-Device (`VID:PID`) Scroll Profiles** | **Supported (`v1.1+`)** | Zero-Input-Monitoring per-device overrides (`vvvv:pppp`), automatic single-mouse matching, and manual pinning when multiple differing mice are connected. Arbitrary keyboard macro remapping remains out of scope. |
 
 ---
 
@@ -31,12 +40,12 @@ English | [简体中文](README.zh-CN.md)
 
 | Mode | Identifier | Kinematics | Best For |
 | :--- | :--- | :--- | :--- |
-| **Crisp Steps** | `linear` | Instant discrete steps scaled smoothly by wheel velocity; zero coasting tail | Terminal paging, spreadsheets, classic stepped feel without macOS acceleration jumps |
-| **Smooth** | `smoothRegular` | Short viscous exponential decay ($\tau = 45\text{ms}, T = 160\text{ms}$) | Snappy code editing and everyday desktop productivity |
-| **Damped Inertia** *(Default)* | `smoothHigh` | Extended damped curve ($\tau = 85\text{ms}, T = 320\text{ms}$) with momentum blending and instant single-notch reverse stop | High-refresh (120Hz ProMotion) long-form reading and web browsing |
+| **Crisp Steps** | `linear` | Instant discrete steps scaled smoothly by wheel velocity; zero coasting tail | Terminal paging, spreadsheets, competitive gaming mice |
+| **Smooth** | `smoothRegular` | Short viscous exponential decay ($\tau = 45\text{ms}, T = 160\text{ms}$) | Snappy code editing, trackballs, everyday desktop productivity |
+| **Damped Inertia** *(Default)* | `smoothHigh` | Extended damped curve ($\tau = 85\text{ms}, T = 320\text{ms}$) with momentum blending, adaptive free-spin tightening, and instant reverse stop | High-refresh (120Hz ProMotion) reading, browsing, and MX Master wheels |
 
 **Optional Modifier & Side-Button Features**:
-- `Shift + Vertical Wheel`: Horizontal scrolling
+- `Shift + Vertical Wheel`: Horizontal scrolling (follows your vertical wheel inversion direction)
 - `Option + Wheel`: Pixel-level fine stepping
 - `Control + Wheel`: Half-page fast jump scaled to the cursor's active display height
 - `Command + Vertical Wheel`: Application zoom (`⌘+` / `⌘-`)
@@ -68,7 +77,8 @@ Anyone cloning the repository can build a ready-to-run bundle out of the box wit
 
 **Advanced Packaging & Runtime Environment Variables**:
 - `SIGN_MODE=adhoc|development|distribution` (default: `adhoc`)
-- `WHEELGLIDE_VERSION=1.0.0` (override `CFBundleShortVersionString`)
+- `WHEELGLIDE_VERSION=1.1.0` (override `CFBundleShortVersionString`)
+- `WHEELGLIDE_BUILD_NUMBER=2` (override `CFBundleVersion`)
 - `WHEELGLIDE_BUNDLE_ID=io.github.wheelglide.app` (override if signing with your own provisioning namespace)
 - `WHEELGLIDE_SCRATCH_PATH=/path/to/scratch` (custom SwiftPM build directory)
 - `WHEELGLIDE_LANG=en|zh-Hans` (explicit runtime UI/CLI locale override)
@@ -107,9 +117,9 @@ Intercepting discrete scroll ticks via a session `CGEventTap` requires **System 
 
 ---
 
-## CLI Diagnostics
+## CLI Diagnostics & Zero-PII Trace Recording
 
-`WheelGlide` includes a read-only CLI mode that inspects hardware polling rates, resident service status, login item health, conflicts, and active physics settings, then exits immediately:
+`WheelGlide` includes a CLI mode for inspecting hardware polling rates, active per-device profiles, conflicts, and capturing 3-second zero-PII scroll event traces (delegated via IPC to the resident instance when running so a duplicate `CGEventTap` is never created):
 
 ```bash
 # Human-readable summary (home directory paths & sensitive tokens redacted by default)
@@ -118,6 +128,9 @@ Intercepting discrete scroll ticks via a session `CGEventTap` requires **System 
 # Structured JSON diagnostics (redacted by default)
 /Applications/WheelGlide.app/Contents/MacOS/WheelGlide --json
 
+# Record a 3-second zero-PII scroll trace for GitHub Issues (prints JSON to stdout or saves to file)
+/Applications/WheelGlide.app/Contents/MacOS/WheelGlide --record-trace --output ~/Desktop/wheelglide-trace.json
+
 # Unredacted full paths for local debugging
 /Applications/WheelGlide.app/Contents/MacOS/WheelGlide --diagnose --full
 
@@ -125,18 +138,18 @@ Intercepting discrete scroll ticks via a session `CGEventTap` requires **System 
 /Applications/WheelGlide.app/Contents/MacOS/WheelGlide --help
 ```
 
-Configuration is stored atomically at `~/Library/Application Support/WheelGlide/config.json` (corrupted JSON files are backed up before overwriting).
+Configuration is stored atomically at `~/Library/Application Support/WheelGlide/config.json` (backward-compatible with `v1.0.0` configs; corrupted JSON files are backed up before overwriting).
 
 ---
 
 ## Using `WheelGlideCore` as a Swift Package
 
-You can embed the pure scroll kinematics & state machine library directly in your own macOS 14+ Swift tools:
+You can embed the pure scroll kinematics, per-device resolver, and trace replay library directly in your own macOS 14+ Swift tools:
 
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/BKPLSKIN/WheelGlide.git", from: "1.0.0")
+    .package(url: "https://github.com/BKPLSKIN/WheelGlide.git", from: "1.1.0")
 ],
 targets: [
     .target(
@@ -148,7 +161,7 @@ targets: [
 ]
 ```
 
-See [`docs/PHYSICS_MODEL.md`](docs/PHYSICS_MODEL.md) for the mathematical derivation of the velocity estimator, saturating step curve, and viscous exponential decay kinematics.
+See [`docs/PHYSICS_MODEL.md`](docs/PHYSICS_MODEL.md) for the mathematical derivation of the velocity estimator, saturating step curve, viscous exponential decay kinematics, and MagSpeed free-spin adaptive damping.
 
 ---
 

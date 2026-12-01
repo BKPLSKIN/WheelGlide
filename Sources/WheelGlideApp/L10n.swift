@@ -89,6 +89,14 @@ enum L10n {
         }
     }
 
+    static func presetDisplayName(for preset: MousePresetDescriptor) -> String {
+        isChinese ? preset.displayNameZH : preset.displayNameEN
+    }
+
+    static func presetSummary(for preset: MousePresetDescriptor) -> String {
+        isChinese ? preset.summaryZH : preset.summaryEN
+    }
+
     static func launchAtLoginSummary(for status: LaunchAgentStatus) -> String {
         if status.isEnabled {
             if status.isLoadedInLaunchd, let pid = status.servicePID, pid > 0 {
@@ -131,7 +139,16 @@ enum L10n {
     private static let enFallback: [String: String] = [
         "app.display_name": "WheelGlide",
         "cli.json_error": "Error: Failed to serialize diagnostics report to JSON.\n",
+        "cli.lock_error": "Error: Unable to acquire single-instance lock (errno %d).\n",
         "cli.unknown_flags": "Unknown command-line option(s): %@\nRun with --help to see supported options.\n",
+        "cli.trace.starting": "Recording %.1fs redacted scroll trace… Roll your mouse wheel now.\n",
+        "cli.trace.saved": "Saved redacted diagnostic trace to: %@\n",
+        "cli.trace.error_busy": "Error: Another diagnostic trace recording is already in progress. Wait a moment and retry.\n",
+        "cli.trace.error_untrusted": "Error: Accessibility permission is required to capture scroll trace events. Grant access in System Settings → Privacy & Security → Accessibility first.\n",
+        "cli.trace.error_paused": "Error: WheelGlide is currently paused or its event tap is inactive. Enable WheelGlide first, then retry.\n",
+        "cli.trace.error_timeout": "Error: Timed out or failed while capturing diagnostic scroll trace.\n",
+        "cli.trace.error_invalid_arg": "Error: Invalid or missing argument value for %@.\n",
+        "cli.trace.error_write": "Error: Failed to write diagnostic trace file: %@\n",
         "cli.help_text": """
         WheelGlide — Native macOS Mouse Wheel Smoothing & Independent Inversion
 
@@ -146,6 +163,9 @@ enum L10n {
           --status                 Alias for --diagnose
           --json                   Print structured diagnostics report as formatted JSON (redacted by default)
           --full                   Include unredacted file paths and instance identifiers with --diagnose / --status / --json
+          --record-trace           Record a 3-second zero-PII scroll event trace and print JSON to stdout
+          --duration <seconds>     Trace recording duration in seconds for --record-trace (0.5–10.0, default: 3.0)
+          --output, -o <file>      Write --record-trace JSON output to <file> instead of stdout
           --help, -h               Show this help message and exit
         """,
         "mode.linear.title": "Crisp Steps",
@@ -184,8 +204,22 @@ enum L10n {
         "menubar.perm.troubleshoot": "Still Untrusted? Open Troubleshooting Guide…",
         "menubar.mouse.none": "External Mouse: None Detected (Trackpad Passed Through)",
         "menubar.mouse.item": "External Mouse: %@",
+        "menubar.mouse.active_suffix": "%@ · Active",
+        "menubar.mouse.custom_badge": "Custom Profile",
+        "menubar.mouse.receiver_badge": "USB Receiver",
+        "menubar.mouse.submenu.device_id": "Device ID: %@",
+        "menubar.mouse.submenu.receiver_hint": "USB Receiver: Pick MX Master / Logitech G preset manually",
+        "menubar.mouse.submenu.recommended": "Recommended Preset: %@",
+        "menubar.mouse.submenu.presets_header": "Apply Vendor Preset",
+        "menubar.mouse.submenu.clear_override": "Clear Device Override (Follow Global)",
+        "menubar.multimouse.menu_title": "Active Mouse Profile: %@",
+        "menubar.multimouse.ambiguous_alert": "⚠️ Multiple Mice Connected — Pin Active Profile",
+        "menubar.multimouse.auto": "Auto-Detect (Fallback to Global When Ambiguous)",
         "menubar.section.mode": "Scroll Mode",
+        "menubar.section.mode_device": "Scroll Mode (%@)",
         "menubar.invert": "Invert External Mouse Wheel (Keep Trackpad Natural)",
+        "menubar.invert_vertical": "Invert Vertical Scroll (Keep Trackpad Natural)",
+        "menubar.invert_horizontal": "Invert Horizontal Thumbwheel",
         "menubar.exclude.resume_in": "Resume WheelGlide in “%@”",
         "menubar.exclude.exclude_app": "Exclude Current App “%@”",
         "menubar.exclude.none": "Exclude Current App (No Active External App)",
@@ -232,9 +266,47 @@ enum L10n {
         "settings.devices.external_transport": "External",
         "settings.devices.buttons_fmt": "%d Buttons",
         "settings.devices.polling_fmt": "%d Hz Polling",
+        "settings.devices.active_badge": "Active",
+        "settings.devices.custom_badge": "Custom Profile",
+        "settings.devices.receiver_badge": "Receiver",
+        "settings.devices.configure_button": "Configure",
+        "settings.devices.editing_button": "Editing",
+        "settings.devices.presets_menu": "Presets",
+        "settings.devices.recommended_fmt": "Recommended: %@",
+        "settings.devices.apply_recommended": "Apply Preset",
+        "settings.devices.applied_preset_fmt": "Preset: %@",
+        "settings.devices.applied_preset_custom_fmt": "Preset: %@ (Customized)",
+        "settings.devices.receiver_hint": "Connected via USB wireless receiver (Bolt / Unifying): macOS exposes the receiver ID without invasive HID channel opening. You can manually pick MX Master or Logitech G from Presets.",
+        "settings.multimouse.ambiguous_title": "Multiple External Mice with Different Profiles Detected",
+        "settings.multimouse.ambiguous_body": "macOS scroll events do not carry per-device hardware IDs without Input Monitoring privileges. WheelGlide is safely using Global Default — select a mouse below to pin its profile while multiple mice stay connected.",
+        "settings.multimouse.multi_connected_title": "Multiple External Mice Connected",
+        "settings.multimouse.multi_connected_body": "All connected mice currently share matching scroll settings. You can pin a specific mouse below if you want to customize it independently.",
+        "settings.multimouse.pinned_title": "Active Profile Pinned to Specific Mouse",
+        "settings.multimouse.pinned_body": "Scroll physics currently use the pinned device profile below whenever that mouse is connected.",
+        "settings.multimouse.picker_label": "Active Profile",
+        "settings.multimouse.auto_option": "Automatic (Single-Mouse Match)",
+        "settings.multimouse.reset_auto": "Switch to Auto",
+        "settings.profile.target_label": "Profile Target",
+        "settings.profile.global_default": "Global Default (All Uncustomized Mice)",
+        "settings.profile.global_short": "Global Default",
+        "settings.profile.offline_fmt": "Saved Device (%@ · Disconnected)",
+        "settings.profile.badge_custom": "Custom Profile",
+        "settings.profile.badge_inheriting": "Following Global",
+        "settings.profile.clear_override": "Clear Device Override (Follow Global)",
+        "settings.profile.clear_override_short": "Follow Global",
+        "settings.profile.vendor_presets": "Vendor Presets",
+        "settings.profile.vendor_presets_apply_global": "Apply Preset to Global Default",
+        "settings.profile.vendor_presets_apply_device": "Apply Preset to Selected Mouse",
+        "settings.profile.scope_hint_global": "Editing Global Default settings shared by any external mouse without a per-device override.",
+        "settings.profile.scope_hint_device_custom": "Editing independent profile for %@ — overrides Global Default when this mouse is active.",
+        "settings.profile.scope_hint_device_inherit": "%@ currently follows Global Default. Adjusting any control or preset below creates an independent profile for it.",
         "settings.feel.section_title": "Scroll Direction & Physics",
         "settings.feel.invert_title": "Invert External Mouse Scroll Direction",
         "settings.feel.invert_subtitle": "Pull wheel down = scroll page down; built-in trackpad & Magic Mouse natural scrolling stay untouched",
+        "settings.feel.invert_vertical_title": "Invert Vertical Scroll",
+        "settings.feel.invert_vertical_subtitle": "Pull wheel down = scroll page down; Shift + vertical wheel horizontal pan follows this direction, while built-in trackpad natural scrolling stays untouched",
+        "settings.feel.invert_horizontal_title": "Invert Horizontal Thumbwheel",
+        "settings.feel.invert_horizontal_subtitle": "Off by default; independently flips physical horizontal wheels and thumbwheels (such as Logitech MX Master)",
         "settings.feel.mode_heading": "Smooth Scroll Mode",
         "settings.feel.speed_preset": "Base Speed Preset",
         "settings.feel.step_multiplier": "Step Size Multiplier",
@@ -242,6 +314,8 @@ enum L10n {
         "settings.feel.advanced_heading": "Fine-Tuning",
         "settings.feel.precise_title": "Precise Low-Speed Ticks",
         "settings.feel.precise_subtitle": "Reduces displacement on single slow wheel notches for line-by-line code and text positioning",
+        "settings.feel.freespin_adaptive_title": "Free-Spin Adaptive Damping (MagSpeed Anti-Double-Inertia)",
+        "settings.feel.freespin_adaptive_subtitle": "Automatically tightens coasting tails during sustained high-speed free-spin (e.g. Logitech MagSpeed) and stops cleanly on finger catch, while keeping 3–6 notch flicks fluid",
         "settings.feel.flywheel_title": "Rapid-Spin Momentum Boost",
         "settings.feel.flywheel_subtitle": "Applies bounded momentum gain on fast consecutive spins (up to 3.0x, capped at 2.5× viewport; keep off for free-spinning wheels)",
         "settings.feel.reverse_stop_title": "Instant Stop on Reverse Notch",
@@ -284,13 +358,38 @@ enum L10n {
         "telemetry.delta.excluded_xy": "raw (%@, %@) -> Bypassed",
         "telemetry.delta.excluded_y": "raw %@ -> Bypassed",
         "telemetry.delta.processed_x": "H-raw %@ -> %@",
-        "telemetry.delta.processed_y": "raw %@ -> %@"
+        "telemetry.delta.processed_xy": "V:%@ H:%@ -> V:%@ H:%@",
+        "telemetry.delta.processed_y": "raw %@ -> %@",
+        "telemetry.trace.section_title": "Diagnostic Event Trace",
+        "telemetry.trace.record_button": "Record 3s Diagnostic Trace",
+        "telemetry.trace.re_record_button": "Re-record",
+        "telemetry.trace.recording_status_fmt": "Recording trace… %.1fs left",
+        "telemetry.trace.recording_hint": "Roll your mouse wheel or thumbwheel now to capture timing and phase behavior.",
+        "telemetry.trace.stop_early": "Stop Early",
+        "telemetry.trace.ready_fmt": "Redacted trace ready (%@)",
+        "telemetry.trace.copy_json": "Copy Redacted JSON (for GitHub Issue)",
+        "telemetry.trace.copied_feedback": "Copied Redacted JSON!",
+        "telemetry.trace.save_json": "Save .json File…",
+        "telemetry.trace.privacy_note": "100% zero-PII JSON: contains no file paths, usernames, app names, or window/cursor privacy data.",
+        "telemetry.trace.inactive_hint": "Enable WheelGlide and grant Accessibility permission first to record live wheel traces.",
+        "telemetry.trace.save_panel_title": "Save Redacted Diagnostic Trace",
+        "telemetry.trace.save_panel_message": "Export zero-PII scroll event trace JSON for bug reports or deterministic replay",
+        "telemetry.trace.save_error_fmt": "Failed to save file: %@"
     ]
 
     private static let zhHansFallback: [String: String] = [
         "app.display_name": "WheelGlide",
         "cli.json_error": "错误：无法将诊断报告序列化为 JSON。\n",
+        "cli.lock_error": "错误：无法获取单实例运行锁（errno %d）。\n",
         "cli.unknown_flags": "未知命令行选项: %@\n请使用 --help 查看支持的选项。\n",
+        "cli.trace.starting": "正在录制 %.1f 秒脱敏滚轮事件轨迹… 请现在拨动外接鼠标滚轮。\n",
+        "cli.trace.saved": "已将脱敏排障轨迹保存至：%@\n",
+        "cli.trace.error_busy": "错误：当前已有另一项排障轨迹录制正在进行中，请稍候再试。\n",
+        "cli.trace.error_untrusted": "错误：录制滚轮轨迹需要 macOS「辅助功能」权限，请先在「系统设置 -> 隐私与安全性 -> 辅助功能」中完成授权。\n",
+        "cli.trace.error_paused": "错误：当前常驻 WheelGlide 处于暂停或待机状态，请先启用引擎后再录制轨迹。\n",
+        "cli.trace.error_timeout": "错误：滚轮排障轨迹录制超时或未能生成有效数据。\n",
+        "cli.trace.error_invalid_arg": "错误：选项 %@ 缺少参数或数值无效。\n",
+        "cli.trace.error_write": "错误：无法写入轨迹文件：%@\n",
         "cli.help_text": """
         WheelGlide — 原生 macOS 鼠标滚轮平滑与独立反转工具
 
@@ -305,6 +404,9 @@ enum L10n {
           --status                 等同于 --diagnose
           --json                   以格式化 JSON 输出结构化诊断报告（默认自动脱敏路径）
           --full                   配合 --diagnose / --status / --json 展开未脱敏的完整本机路径与实例标识
+          --record-trace           录制 3 秒零隐私滚轮事件排障轨迹并向标准输出打印脱敏 JSON
+          --duration <秒>          指定 --record-trace 录制时长（0.5–10.0 秒，默认 3.0 秒）
+          --output, -o <文件>      将 --record-trace 生成的脱敏 JSON 保存到指定文件
           --help, -h               显示本帮助信息并退出
         """,
         "mode.linear.title": "即时步进",
@@ -343,8 +445,22 @@ enum L10n {
         "menubar.perm.troubleshoot": "已开启仍无效？打开权限排障向导…",
         "menubar.mouse.none": "外接鼠标：未检测到设备（触控板原生透传）",
         "menubar.mouse.item": "外接鼠标：%@",
+        "menubar.mouse.active_suffix": "%@ · 当前生效",
+        "menubar.mouse.custom_badge": "独立配置",
+        "menubar.mouse.receiver_badge": "无线接收器",
+        "menubar.mouse.submenu.device_id": "硬件标识：%@",
+        "menubar.mouse.submenu.receiver_hint": "接收器连接：可手动点选 MX Master 或 Logitech G 预设",
+        "menubar.mouse.submenu.recommended": "推荐预设：%@（一键套用）",
+        "menubar.mouse.submenu.presets_header": "套用主流鼠标预设",
+        "menubar.mouse.submenu.clear_override": "清除设备覆盖（恢复跟随全局）",
+        "menubar.multimouse.menu_title": "多鼠配置锁定：%@",
+        "menubar.multimouse.ambiguous_alert": "⚠️ 多鼠标配置冲突 — 点击指定生效设备",
+        "menubar.multimouse.auto": "自动识别（多鼠差异时回退全局默认）",
         "menubar.section.mode": "滚动模式",
+        "menubar.section.mode_device": "滚动模式（%@）",
         "menubar.invert": "反转外接鼠标滚轮方向（保留触控板自然滚动）",
+        "menubar.invert_vertical": "反转垂直滚轮方向（保留触控板自然滚动）",
+        "menubar.invert_horizontal": "反转水平滚轮（拇指轮）方向",
         "menubar.exclude.resume_in": "在「%@」中恢复 WheelGlide",
         "menubar.exclude.exclude_app": "排除当前应用「%@」",
         "menubar.exclude.none": "排除当前应用（暂无外部活跃应用）",
@@ -391,9 +507,47 @@ enum L10n {
         "settings.devices.external_transport": "外部通道",
         "settings.devices.buttons_fmt": "%d 键",
         "settings.devices.polling_fmt": "%d Hz 回报率",
+        "settings.devices.active_badge": "当前生效",
+        "settings.devices.custom_badge": "独立配置",
+        "settings.devices.receiver_badge": "接收器",
+        "settings.devices.configure_button": "独立配置",
+        "settings.devices.editing_button": "正在编辑",
+        "settings.devices.presets_menu": "套用预设",
+        "settings.devices.recommended_fmt": "推荐预设：%@",
+        "settings.devices.apply_recommended": "一键套用",
+        "settings.devices.applied_preset_fmt": "已用预设：%@",
+        "settings.devices.applied_preset_custom_fmt": "已用预设：%@（已微调）",
+        "settings.devices.receiver_hint": "通过罗技 Bolt / Unifying 等无线接收器接入时，免权限模式下仅暴露接收器 ID；可在预设菜单手动选择 MX Master 或 Logitech G 等预设。",
+        "settings.multimouse.ambiguous_title": "检测到多只不同配置的外接鼠标同时接入",
+        "settings.multimouse.ambiguous_body": "macOS 公开滚轮事件不携带物理设备序列号（免输入监控权限）。当前已安全回退至「全局默认」，你可在下方一键指定当前优先使用哪只鼠标的配置：",
+        "settings.multimouse.multi_connected_title": "已同时接入多只外接鼠标",
+        "settings.multimouse.multi_connected_body": "当前接入的多只鼠标滚轮参数一致；如需单独定制并固定使用其中某只鼠标的配置，可在下方锁定：",
+        "settings.multimouse.pinned_title": "已手动指定当前生效的鼠标配置",
+        "settings.multimouse.pinned_body": "当所选鼠标在线时，引擎将固定套用该设备的滚轮参数；也可随时切回自动识别。",
+        "settings.multimouse.picker_label": "生效配置源",
+        "settings.multimouse.auto_option": "自动识别（单鼠自动匹配）",
+        "settings.multimouse.reset_auto": "切回自动",
+        "settings.profile.target_label": "配置作用范围",
+        "settings.profile.global_default": "全局默认（所有未单独定制的鼠标）",
+        "settings.profile.global_short": "全局默认",
+        "settings.profile.offline_fmt": "已存设备（%@ · 未连接）",
+        "settings.profile.badge_custom": "独立配置",
+        "settings.profile.badge_inheriting": "跟随全局",
+        "settings.profile.clear_override": "清除设备覆盖恢复跟随全局",
+        "settings.profile.clear_override_short": "恢复跟随全局",
+        "settings.profile.vendor_presets": "主流鼠标预设",
+        "settings.profile.vendor_presets_apply_global": "将预设套用至全局默认",
+        "settings.profile.vendor_presets_apply_device": "将预设套用至当前鼠标",
+        "settings.profile.scope_hint_global": "当前正在编辑「全局默认」参数，对所有未单独定制覆盖的外接鼠标生效。",
+        "settings.profile.scope_hint_device_custom": "当前正在编辑 %@ 的独立配置，该鼠标生效时将自动覆盖全局默认参数。",
+        "settings.profile.scope_hint_device_inherit": "%@ 当前跟随全局默认；调整下方任意开关、滑块或套用预设将自动为其创建独立配置。",
         "settings.feel.section_title": "滚动方向与手感核心",
         "settings.feel.invert_title": "反转外接鼠标滚轮方向",
         "settings.feel.invert_subtitle": "鼠标下拨 = 页面下滚；内置触控板与 Magic Mouse 自然滚动保持开启且不受影响",
+        "settings.feel.invert_vertical_title": "反转垂直滚轮方向",
+        "settings.feel.invert_vertical_subtitle": "鼠标下拨 = 页面下滚；Shift + 垂直滚轮横移同样跟随此方向，内置触控板与 Magic Mouse 自然滚动不受影响",
+        "settings.feel.invert_horizontal_title": "反转水平滚轮（拇指轮）方向",
+        "settings.feel.invert_horizontal_subtitle": "默认关闭，适配罗技 MX Master 等独立物理水平滚轮 / 拇指轮的左右滚动方向",
         "settings.feel.mode_heading": "平滑滚动模式",
         "settings.feel.speed_preset": "基础速度档位",
         "settings.feel.step_multiplier": "步长倍率",
@@ -401,6 +555,8 @@ enum L10n {
         "settings.feel.advanced_heading": "进阶物理手感",
         "settings.feel.precise_title": "慢拨精准模式",
         "settings.feel.precise_subtitle": "慢速逐格轻拨时压低起步像素，方便逐行阅读与代码精确定位",
+        "settings.feel.freespin_adaptive_title": "无极飞轮自适应短阻尼（MagSpeed 防双重惯性）",
+        "settings.feel.freespin_adaptive_subtitle": "识别罗技 MagSpeed 等高速自由飞轮并平滑收紧阻尼尾迹，配合手指按停快速收敛消除双重惯性过冲，同时保留普通 3–6 格拨动的丝滑尾迹",
         "settings.feel.flywheel_title": "连续快刷动量提速",
         "settings.feel.flywheel_subtitle": "连续快速刷轮时温和叠加动量增益（最高 3.0x，总行程封顶 2.5 倍视口高度；罗技自由飞轮鼠标建议保持关闭）",
         "settings.feel.reverse_stop_title": "反向拨动一格瞬间急停",
@@ -443,7 +599,23 @@ enum L10n {
         "telemetry.delta.excluded_xy": "raw (%@, %@) -> 排除跳过",
         "telemetry.delta.excluded_y": "raw %@ -> 排除跳过",
         "telemetry.delta.processed_x": "横向 raw %@ -> %@",
-        "telemetry.delta.processed_y": "raw %@ -> %@"
+        "telemetry.delta.processed_xy": "纵向:%@ 横向:%@ -> 纵向:%@ 横向:%@",
+        "telemetry.delta.processed_y": "raw %@ -> %@",
+        "telemetry.trace.section_title": "排障事件轨迹录制",
+        "telemetry.trace.record_button": "录制 3 秒排障轨迹",
+        "telemetry.trace.re_record_button": "重新录制",
+        "telemetry.trace.recording_status_fmt": "正在录制滚轮轨迹… 剩余 %.1f 秒",
+        "telemetry.trace.recording_hint": "请现在拨动鼠标主滚轮或拇指横轮以复现并采集相位轨迹…",
+        "telemetry.trace.stop_early": "提前结束",
+        "telemetry.trace.ready_fmt": "脱敏轨迹已生成（%@）",
+        "telemetry.trace.copy_json": "复制脱敏 JSON（用于 GitHub Issue）",
+        "telemetry.trace.copied_feedback": "已复制脱敏 JSON！",
+        "telemetry.trace.save_json": "保存 .json 文件…",
+        "telemetry.trace.privacy_note": "100% 零隐私采集：不含任何文件路径、用户名、应用名或窗口/光标隐私信息。",
+        "telemetry.trace.inactive_hint": "请先启用 WheelGlide 并完成辅助功能授权后再录制实时排障轨迹。",
+        "telemetry.trace.save_panel_title": "保存脱敏排障事件轨迹",
+        "telemetry.trace.save_panel_message": "导出不含任何路径、用户名或窗口隐私信息的滚轮轨迹 JSON（可用于 GitHub Issue）",
+        "telemetry.trace.save_error_fmt": "保存文件失败：%@"
     ]
 }
 

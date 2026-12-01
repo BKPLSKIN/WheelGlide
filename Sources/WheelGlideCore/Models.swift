@@ -200,29 +200,171 @@ public enum ScrollSpeedPreset: String, Codable, CaseIterable, Sendable {
     }
 }
 
-// MARK: - 核心配置结构体
+// MARK: - 按设备独立覆盖配置（Per-Device Profile Override）
+
+public struct DeviceProfileOverride: Codable, Equatable, Sendable {
+    public var presetID: String?
+    public var invertMouseScroll: Bool?
+    public var invertHorizontalScroll: Bool?
+    public var mode: ScrollMode?
+    public var speedPreset: ScrollSpeedPreset?
+    public var stepSizeMultiplier: Double?
+    public var preciseLowSpeed: Bool?
+    public var fastScrollFlywheel: Bool?
+    public var instantReverseStop: Bool?
+    public var freeSpinAdaptiveDamping: Bool?
+
+    public init(
+        presetID: String? = nil,
+        invertMouseScroll: Bool? = nil,
+        invertHorizontalScroll: Bool? = nil,
+        mode: ScrollMode? = nil,
+        speedPreset: ScrollSpeedPreset? = nil,
+        stepSizeMultiplier: Double? = nil,
+        preciseLowSpeed: Bool? = nil,
+        fastScrollFlywheel: Bool? = nil,
+        instantReverseStop: Bool? = nil,
+        freeSpinAdaptiveDamping: Bool? = nil
+    ) {
+        let trimmedPreset = presetID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.presetID = (trimmedPreset?.isEmpty == false) ? trimmedPreset : nil
+        self.invertMouseScroll = invertMouseScroll
+        self.invertHorizontalScroll = invertHorizontalScroll
+        self.mode = mode
+        self.speedPreset = speedPreset
+        if let mult = stepSizeMultiplier {
+            self.stepSizeMultiplier = mult.isFinite ? WheelGlideConfig.sanitizeStepMultiplier(mult) : nil
+        } else {
+            self.stepSizeMultiplier = nil
+        }
+        self.preciseLowSpeed = preciseLowSpeed
+        self.fastScrollFlywheel = fastScrollFlywheel
+        self.instantReverseStop = instantReverseStop
+        self.freeSpinAdaptiveDamping = freeSpinAdaptiveDamping
+    }
+
+    public var hasAnyOverride: Bool {
+        presetID != nil
+            || invertMouseScroll != nil
+            || invertHorizontalScroll != nil
+            || mode != nil
+            || speedPreset != nil
+            || stepSizeMultiplier != nil
+            || preciseLowSpeed != nil
+            || fastScrollFlywheel != nil
+            || instantReverseStop != nil
+            || freeSpinAdaptiveDamping != nil
+    }
+
+    public func normalized() -> DeviceProfileOverride {
+        DeviceProfileOverride(
+            presetID: presetID,
+            invertMouseScroll: invertMouseScroll,
+            invertHorizontalScroll: invertHorizontalScroll,
+            mode: mode,
+            speedPreset: speedPreset,
+            stepSizeMultiplier: stepSizeMultiplier,
+            preciseLowSpeed: preciseLowSpeed,
+            fastScrollFlywheel: fastScrollFlywheel,
+            instantReverseStop: instantReverseStop,
+            freeSpinAdaptiveDamping: freeSpinAdaptiveDamping
+        )
+    }
+
+    /// 当需要将携带 `presetID` 的设备覆盖转为自定义覆盖并清空 `presetID` 时，
+    /// 先将预设的推荐基线值具化到未显式覆盖的字段上，防止修改单个开关意外丢失预设的模式/档位/倍率。
+    public func materializingPresetBaseline(clearingPresetID: Bool = false) -> DeviceProfileOverride {
+        var copy = self.normalized()
+        if let pid = copy.presetID, let preset = MousePresetCatalog.preset(withID: pid) {
+            if copy.mode == nil { copy.mode = preset.mode }
+            if copy.speedPreset == nil { copy.speedPreset = preset.speedPreset }
+            if copy.stepSizeMultiplier == nil { copy.stepSizeMultiplier = preset.stepSizeMultiplier }
+            if copy.invertHorizontalScroll == nil { copy.invertHorizontalScroll = preset.invertHorizontalScroll }
+            if copy.freeSpinAdaptiveDamping == nil { copy.freeSpinAdaptiveDamping = preset.freeSpinAdaptiveDamping }
+            if copy.preciseLowSpeed == nil { copy.preciseLowSpeed = preset.preciseLowSpeed }
+            if copy.fastScrollFlywheel == nil { copy.fastScrollFlywheel = false }
+        }
+        if clearingPresetID {
+            copy.presetID = nil
+        }
+        return copy.normalized()
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case presetID
+        case invertMouseScroll
+        case invertHorizontalScroll
+        case mode
+        case speedPreset
+        case stepSizeMultiplier
+        case preciseLowSpeed
+        case fastScrollFlywheel
+        case instantReverseStop
+        case freeSpinAdaptiveDamping
+    }
+
+    public init(from decoder: any Decoder) throws {
+        // 要求顶层必须是键值字典容器（损坏的字符串/数组条目会在此抛错并由外层 LossyDecodableValue 整条隔离跳过），
+        // 字典内部各字段容错解码，单个枚举拼写错误不连累同一设备的其他合法覆盖项。
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func lenient<T: Decodable>(_ t: T.Type, _ k: CodingKeys) -> T? {
+            (try? c.decodeIfPresent(t, forKey: k)) ?? nil
+        }
+        self.init(
+            presetID: lenient(String.self, .presetID),
+            invertMouseScroll: lenient(Bool.self, .invertMouseScroll),
+            invertHorizontalScroll: lenient(Bool.self, .invertHorizontalScroll),
+            mode: lenient(ScrollMode.self, .mode),
+            speedPreset: lenient(ScrollSpeedPreset.self, .speedPreset),
+            stepSizeMultiplier: lenient(Double.self, .stepSizeMultiplier),
+            preciseLowSpeed: lenient(Bool.self, .preciseLowSpeed),
+            fastScrollFlywheel: lenient(Bool.self, .fastScrollFlywheel),
+            instantReverseStop: lenient(Bool.self, .instantReverseStop),
+            freeSpinAdaptiveDamping: lenient(Bool.self, .freeSpinAdaptiveDamping)
+        )
+    }
+}
+
+/// 逐条容错解码包装器：当某条设备覆盖 JSON 损坏或含未知枚举值时仅跳过该条，绝不重置整份配置文件
+private struct LossyDecodableValue<Value: Decodable>: Decodable {
+    let value: Value?
+
+    init(from decoder: any Decoder) throws {
+        self.value = try? Value(from: decoder)
+    }
+}
+
+// MARK: - 核心配置结构体（v2 Schema，100% 向后兼容 v1.0 config.json）
 
 public struct WheelGlideConfig: Codable, Equatable, Sendable {
+    public static let currentSchemaVersion: Int = 2
     public static let minStepSizeMultiplier: Double = 0.1
     public static let maxStepSizeMultiplier: Double = 10.0
+    public static let naturalScrollingUserInfoKey = CodingUserInfoKey(rawValue: "io.github.wheelglide.naturalScrolling")!
+
     public static var selfBundleIdentifier: String {
         AppIdentity.currentBundleID
     }
 
+    public var configSchemaVersion: Int
     public var isEnabled: Bool
     public var invertMouseScroll: Bool
+    public var invertHorizontalScroll: Bool
     public var mode: ScrollMode
     public var speedPreset: ScrollSpeedPreset
     public var stepSizeMultiplier: Double
     public var preciseLowSpeed: Bool
     public var fastScrollFlywheel: Bool
     public var instantReverseStop: Bool
+    public var freeSpinAdaptiveDamping: Bool
     public var shiftToHorizontal: Bool
     public var optionToPrecise: Bool
     public var controlToFastPage: Bool
     public var commandToZoom: Bool
     public var sideButtonsBackForward: Bool
     public var excludedBundleIDs: [String]
+    public var pinnedDeviceKey: String?
+    public var deviceProfiles: [String: DeviceProfileOverride]
 
     public init(
         isEnabled: Bool = true,
@@ -238,38 +380,107 @@ public struct WheelGlideConfig: Codable, Equatable, Sendable {
         controlToFastPage: Bool = true,
         commandToZoom: Bool = false,
         sideButtonsBackForward: Bool = true,
-        excludedBundleIDs: [String] = []
+        excludedBundleIDs: [String] = [],
+        configSchemaVersion: Int = WheelGlideConfig.currentSchemaVersion,
+        invertHorizontalScroll: Bool = false,
+        freeSpinAdaptiveDamping: Bool = true,
+        pinnedDeviceKey: String? = nil,
+        deviceProfiles: [String: DeviceProfileOverride] = [:]
     ) {
+        self.configSchemaVersion = max(Self.currentSchemaVersion, configSchemaVersion)
         self.isEnabled = isEnabled
         self.invertMouseScroll = invertMouseScroll
+        self.invertHorizontalScroll = invertHorizontalScroll
         self.mode = mode
         self.speedPreset = speedPreset
         self.stepSizeMultiplier = Self.sanitizeStepMultiplier(stepSizeMultiplier)
         self.preciseLowSpeed = preciseLowSpeed
         self.fastScrollFlywheel = fastScrollFlywheel
         self.instantReverseStop = instantReverseStop
+        self.freeSpinAdaptiveDamping = freeSpinAdaptiveDamping
         self.shiftToHorizontal = shiftToHorizontal
         self.optionToPrecise = optionToPrecise
         self.controlToFastPage = controlToFastPage
         self.commandToZoom = commandToZoom
         self.sideButtonsBackForward = sideButtonsBackForward
         self.excludedBundleIDs = Self.sanitizeExcludedBundleIDs(excludedBundleIDs)
+        self.pinnedDeviceKey = pinnedDeviceKey.flatMap(DeviceKey.normalize)
+        self.deviceProfiles = Self.sanitizeDeviceProfiles(deviceProfiles)
     }
 
-    /// 首次启动默认配置：自动对齐当前系统「自然滚动」偏好，且默认关闭额外连拨飞轮防自由轮暴冲
+    /// 首次启动默认配置：垂直轴自动对齐系统「自然滚动」偏好，水平拇指轮默认不反转，开启自由飞轮自适应短阻尼
     public static var defaultConfig: WheelGlideConfig {
         WheelGlideConfig(
             invertMouseScroll: SystemEnvironmentSupport.isSystemNaturalScrollingEnabled(),
-            fastScrollFlywheel: false
+            fastScrollFlywheel: false,
+            invertHorizontalScroll: false,
+            freeSpinAdaptiveDamping: true
         )
     }
 
-    /// 对外提供统一的边界消毒（防止手工修改 JSON 或代码赋值传入 NaN/Infinity/越界倍率或重复空串 BundleID）
+    /// 对外提供统一的边界消毒（防止手工修改 JSON 或代码赋值传入 NaN/Infinity/越界倍率或非法设备键）
     public func normalized() -> WheelGlideConfig {
         var copy = self
+        copy.configSchemaVersion = max(Self.currentSchemaVersion, copy.configSchemaVersion)
         copy.stepSizeMultiplier = Self.sanitizeStepMultiplier(copy.stepSizeMultiplier)
         copy.excludedBundleIDs = Self.sanitizeExcludedBundleIDs(copy.excludedBundleIDs)
+        copy.pinnedDeviceKey = copy.pinnedDeviceKey.flatMap(DeviceKey.normalize)
+        copy.deviceProfiles = Self.sanitizeDeviceProfiles(copy.deviceProfiles)
         return copy
+    }
+
+    /// 解析指定硬件 `deviceKey`（如 `"046d:b034"`）对应的平坦生效配置：
+    /// 继承链：`全局基线 -> 绑定的预设基线 (presetID) -> 设备显式非 nil 覆盖项`
+    public func effectiveConfig(forDeviceKey key: String?) -> WheelGlideConfig {
+        var resolved = self.normalized()
+        guard let rawKey = key,
+              let normKey = DeviceKey.normalize(rawKey),
+              let override = resolved.deviceProfiles[normKey]
+        else {
+            return resolved
+        }
+
+        if let presetID = override.presetID,
+           let preset = MousePresetCatalog.preset(withID: presetID)
+        {
+            resolved.mode = preset.mode
+            resolved.speedPreset = preset.speedPreset
+            resolved.stepSizeMultiplier = preset.stepSizeMultiplier
+            resolved.invertHorizontalScroll = preset.invertHorizontalScroll
+            resolved.freeSpinAdaptiveDamping = preset.freeSpinAdaptiveDamping
+            resolved.preciseLowSpeed = preset.preciseLowSpeed
+            resolved.fastScrollFlywheel = false
+        }
+
+        if let val = override.invertMouseScroll {
+            resolved.invertMouseScroll = val
+        }
+        if let val = override.invertHorizontalScroll {
+            resolved.invertHorizontalScroll = val
+        }
+        if let val = override.mode {
+            resolved.mode = val
+        }
+        if let val = override.speedPreset {
+            resolved.speedPreset = val
+        }
+        if let val = override.stepSizeMultiplier {
+            resolved.stepSizeMultiplier = Self.sanitizeStepMultiplier(val)
+        }
+        if let val = override.preciseLowSpeed {
+            resolved.preciseLowSpeed = val
+        }
+        if let val = override.fastScrollFlywheel {
+            resolved.fastScrollFlywheel = val
+        }
+        if let val = override.instantReverseStop {
+            resolved.instantReverseStop = val
+        }
+        if let val = override.freeSpinAdaptiveDamping {
+            resolved.freeSpinAdaptiveDamping = val
+        }
+
+        return resolved.normalized()
     }
 
     public static func sanitizeStepMultiplier(_ raw: Double) -> Double {
@@ -293,42 +504,132 @@ public struct WheelGlideConfig: Codable, Equatable, Sendable {
         return result
     }
 
+    public static func sanitizeDeviceProfiles(
+        _ rawProfiles: [String: DeviceProfileOverride]
+    ) -> [String: DeviceProfileOverride] {
+        guard !rawProfiles.isEmpty else { return [:] }
+        var grouped: [String: [DeviceProfileOverride]] = [:]
+        for (rawKey, rawOverride) in rawProfiles {
+            guard let normKey = DeviceKey.normalize(rawKey) else { continue }
+            let clean = rawOverride.normalized()
+            guard clean.hasAnyOverride else { continue }
+            grouped[normKey, default: []].append(clean)
+        }
+        var sanitized: [String: DeviceProfileOverride] = [:]
+        for (normKey, candidates) in grouped {
+            guard let first = candidates.first,
+                  candidates.allSatisfy({ $0 == first })
+            else {
+                // 大小写别名若指向互相矛盾的配置则整组丢弃，杜绝字典遍历随机顺序导致行为不确定
+                continue
+            }
+            sanitized[normKey] = first
+        }
+        return sanitized
+    }
+
     private enum CodingKeys: String, CodingKey {
+        case configSchemaVersion
         case isEnabled
         case invertMouseScroll
+        case invertVerticalScroll
+        case invertHorizontalScroll
         case mode
         case speedPreset
         case stepSizeMultiplier
         case preciseLowSpeed
         case fastScrollFlywheel
         case instantReverseStop
+        case freeSpinAdaptiveDamping
         case shiftToHorizontal
         case optionToPrecise
         case controlToFastPage
         case commandToZoom
         case sideButtonsBackForward
         case excludedBundleIDs
+        case pinnedDeviceKey
+        case deviceProfiles
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let defaults = WheelGlideConfig.defaultConfig
-        self.isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? defaults.isEnabled
-        self.invertMouseScroll = try container.decodeIfPresent(Bool.self, forKey: .invertMouseScroll) ?? defaults.invertMouseScroll
-        self.mode = try container.decodeIfPresent(ScrollMode.self, forKey: .mode) ?? defaults.mode
-        self.speedPreset = try container.decodeIfPresent(ScrollSpeedPreset.self, forKey: .speedPreset) ?? defaults.speedPreset
-        let decodedMult = try container.decodeIfPresent(Double.self, forKey: .stepSizeMultiplier) ?? defaults.stepSizeMultiplier
+        let naturalDefault = (decoder.userInfo[Self.naturalScrollingUserInfoKey] as? Bool)
+            ?? SystemEnvironmentSupport.isSystemNaturalScrollingEnabled()
+
+        func decodeLenient<T: Decodable>(_ type: T.Type, forKey key: CodingKeys) -> T? {
+            (try? container.decodeIfPresent(type, forKey: key)) ?? nil
+        }
+
+        let decodedVersion = decodeLenient(Int.self, forKey: .configSchemaVersion) ?? 1
+        self.configSchemaVersion = max(Self.currentSchemaVersion, decodedVersion)
+        self.isEnabled = decodeLenient(Bool.self, forKey: .isEnabled) ?? true
+
+        let explicitMouseInvert = decodeLenient(Bool.self, forKey: .invertMouseScroll)
+        let aliasVertInvert = decodeLenient(Bool.self, forKey: .invertVerticalScroll)
+        let legacyOrExplicitVert = explicitMouseInvert ?? aliasVertInvert
+        self.invertMouseScroll = legacyOrExplicitVert ?? naturalDefault
+
+        if let explicitHoriz = decodeLenient(Bool.self, forKey: .invertHorizontalScroll) {
+            self.invertHorizontalScroll = explicitHoriz
+        } else if decodedVersion < 2, let legacyInvert = legacyOrExplicitVert {
+            // v1.0 存量配置升级迁移：v1.0 单开关同时反转纵横两轴，升级至 v2 时沿用旧值确保拇指轮方向零突变；
+            // 全新安装（无旧文件或 v2 缺省）仍默认 false。
+            self.invertHorizontalScroll = legacyInvert
+        } else {
+            self.invertHorizontalScroll = false
+        }
+
+        self.mode = decodeLenient(ScrollMode.self, forKey: .mode) ?? .smoothHigh
+        self.speedPreset = decodeLenient(ScrollSpeedPreset.self, forKey: .speedPreset) ?? .medium
+        let decodedMult = decodeLenient(Double.self, forKey: .stepSizeMultiplier) ?? 1.0
         self.stepSizeMultiplier = Self.sanitizeStepMultiplier(decodedMult)
-        self.preciseLowSpeed = try container.decodeIfPresent(Bool.self, forKey: .preciseLowSpeed) ?? defaults.preciseLowSpeed
-        self.fastScrollFlywheel = try container.decodeIfPresent(Bool.self, forKey: .fastScrollFlywheel) ?? defaults.fastScrollFlywheel
-        self.instantReverseStop = try container.decodeIfPresent(Bool.self, forKey: .instantReverseStop) ?? defaults.instantReverseStop
-        self.shiftToHorizontal = try container.decodeIfPresent(Bool.self, forKey: .shiftToHorizontal) ?? defaults.shiftToHorizontal
-        self.optionToPrecise = try container.decodeIfPresent(Bool.self, forKey: .optionToPrecise) ?? defaults.optionToPrecise
-        self.controlToFastPage = try container.decodeIfPresent(Bool.self, forKey: .controlToFastPage) ?? defaults.controlToFastPage
-        self.commandToZoom = try container.decodeIfPresent(Bool.self, forKey: .commandToZoom) ?? defaults.commandToZoom
-        self.sideButtonsBackForward = try container.decodeIfPresent(Bool.self, forKey: .sideButtonsBackForward) ?? defaults.sideButtonsBackForward
-        let decodedExcluded = try container.decodeIfPresent([String].self, forKey: .excludedBundleIDs) ?? defaults.excludedBundleIDs
+        self.preciseLowSpeed = decodeLenient(Bool.self, forKey: .preciseLowSpeed) ?? false
+        self.fastScrollFlywheel = decodeLenient(Bool.self, forKey: .fastScrollFlywheel) ?? false
+        self.instantReverseStop = decodeLenient(Bool.self, forKey: .instantReverseStop) ?? true
+        self.freeSpinAdaptiveDamping = decodeLenient(Bool.self, forKey: .freeSpinAdaptiveDamping) ?? true
+        self.shiftToHorizontal = decodeLenient(Bool.self, forKey: .shiftToHorizontal) ?? true
+        self.optionToPrecise = decodeLenient(Bool.self, forKey: .optionToPrecise) ?? true
+        self.controlToFastPage = decodeLenient(Bool.self, forKey: .controlToFastPage) ?? true
+        self.commandToZoom = decodeLenient(Bool.self, forKey: .commandToZoom) ?? false
+        self.sideButtonsBackForward = decodeLenient(Bool.self, forKey: .sideButtonsBackForward) ?? true
+
+        let decodedExcluded = decodeLenient([String].self, forKey: .excludedBundleIDs) ?? []
         self.excludedBundleIDs = Self.sanitizeExcludedBundleIDs(decodedExcluded)
+
+        self.pinnedDeviceKey = decodeLenient(String.self, forKey: .pinnedDeviceKey).flatMap(DeviceKey.normalize)
+
+        let rawProfiles = decodeLenient([String: LossyDecodableValue<DeviceProfileOverride>].self, forKey: .deviceProfiles) ?? [:]
+        var validProfiles: [String: DeviceProfileOverride] = [:]
+        for (rawKey, box) in rawProfiles {
+            if let value = box.value {
+                validProfiles[rawKey] = value
+            }
+        }
+        self.deviceProfiles = Self.sanitizeDeviceProfiles(validProfiles)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        let clean = self.normalized()
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(clean.configSchemaVersion, forKey: .configSchemaVersion)
+        try container.encode(clean.isEnabled, forKey: .isEnabled)
+        try container.encode(clean.invertMouseScroll, forKey: .invertMouseScroll)
+        try container.encode(clean.invertHorizontalScroll, forKey: .invertHorizontalScroll)
+        try container.encode(clean.mode, forKey: .mode)
+        try container.encode(clean.speedPreset, forKey: .speedPreset)
+        try container.encode(clean.stepSizeMultiplier, forKey: .stepSizeMultiplier)
+        try container.encode(clean.preciseLowSpeed, forKey: .preciseLowSpeed)
+        try container.encode(clean.fastScrollFlywheel, forKey: .fastScrollFlywheel)
+        try container.encode(clean.instantReverseStop, forKey: .instantReverseStop)
+        try container.encode(clean.freeSpinAdaptiveDamping, forKey: .freeSpinAdaptiveDamping)
+        try container.encode(clean.shiftToHorizontal, forKey: .shiftToHorizontal)
+        try container.encode(clean.optionToPrecise, forKey: .optionToPrecise)
+        try container.encode(clean.controlToFastPage, forKey: .controlToFastPage)
+        try container.encode(clean.commandToZoom, forKey: .commandToZoom)
+        try container.encode(clean.sideButtonsBackForward, forKey: .sideButtonsBackForward)
+        try container.encode(clean.excludedBundleIDs, forKey: .excludedBundleIDs)
+        try container.encodeIfPresent(clean.pinnedDeviceKey, forKey: .pinnedDeviceKey)
+        try container.encode(clean.deviceProfiles, forKey: .deviceProfiles)
     }
 }
 
@@ -362,6 +663,16 @@ public struct ConnectedMouseInfo: Identifiable, Codable, Equatable, Sendable {
         self.productID = productID
         self.buttonCount = buttonCount
         self.reportIntervalMicroseconds = reportIntervalMicroseconds
+    }
+
+    /// 规范化小写四位十六进制 `"vvvv:pppp"` 键（如 `"3434:d028"`、`"046d:b034"`）
+    public var deviceKey: String {
+        DeviceKey.make(vendorID: vendorID, productID: productID)
+    }
+
+    /// 是否为通用 USB 无线接收器（如罗技 Bolt `046d:c548`、Unifying `046d:c52b` 等）
+    public var isWirelessReceiver: Bool {
+        MousePresetCatalog.isUSBWirelessReceiver(self)
     }
 
     /// 隐藏包含 USB 物理拓扑 locationID 或设备名后缀的实例键，仅保留公开的 VID:PID
@@ -697,10 +1008,11 @@ public struct DiagnosticsReport: Codable, Equatable, Sendable {
             lines.append("--- 当前修正配置 ---")
             lines.append("配置文件: \(report.configPath)")
             lines.append("总开关: \(report.currentConfig.isEnabled ? "已启用" : "已暂停")")
-            lines.append("独立反转外接鼠标: \(report.currentConfig.invertMouseScroll ? "开启" : "关闭")")
+            lines.append("方向反转: 垂直滚轮=\(report.currentConfig.invertMouseScroll ? "开启" : "关闭") | 水平拇指轮=\(report.currentConfig.invertHorizontalScroll ? "开启" : "关闭")")
             lines.append("滚动模式: \(report.currentConfig.mode.localizedDisplayName(chinese: true)) (\(report.currentConfig.mode.rawValue))")
             lines.append("速度档位: \(report.currentConfig.speedPreset.localizedDisplayName(chinese: true)) | 步长倍率: \(String(format: "%.2fx", report.currentConfig.stepSizeMultiplier))")
-            lines.append("手感细节: 慢拨精准=\(report.currentConfig.preciseLowSpeed) | 连拨动量=\(report.currentConfig.fastScrollFlywheel) | 反向急停=\(report.currentConfig.instantReverseStop)")
+            lines.append("手感细节: 慢拨精准=\(report.currentConfig.preciseLowSpeed) | 连拨动量=\(report.currentConfig.fastScrollFlywheel) | 反向急停=\(report.currentConfig.instantReverseStop) | 飞轮自适应短阻尼=\(report.currentConfig.freeSpinAdaptiveDamping)")
+            lines.append("设备配置: 已定制 \(report.currentConfig.deviceProfiles.count) 台外接鼠标独立参数\(report.currentConfig.pinnedDeviceKey.map { " (锁定设备: \($0))" } ?? "")")
             lines.append("修饰与侧键: Shift横滚=\(report.currentConfig.shiftToHorizontal) | Option精滚=\(report.currentConfig.optionToPrecise) | Ctrl快滚=\(report.currentConfig.controlToFastPage) | Cmd缩放=\(report.currentConfig.commandToZoom) | 侧键前进后退=\(report.currentConfig.sideButtonsBackForward)")
             if report.currentConfig.excludedBundleIDs.isEmpty {
                 lines.append("排除应用: 无")
@@ -761,10 +1073,11 @@ public struct DiagnosticsReport: Codable, Equatable, Sendable {
             lines.append("--- Active Configuration ---")
             lines.append("Config Path: \(report.configPath)")
             lines.append("Master Switch: \(report.currentConfig.isEnabled ? "Enabled" : "Paused")")
-            lines.append("Invert External Mouse: \(report.currentConfig.invertMouseScroll ? "On" : "Off")")
+            lines.append("Invert Scroll: Vertical=\(report.currentConfig.invertMouseScroll ? "On" : "Off") | HorizontalThumbwheel=\(report.currentConfig.invertHorizontalScroll ? "On" : "Off")")
             lines.append("Scroll Mode: \(report.currentConfig.mode.localizedDisplayName(chinese: false)) (\(report.currentConfig.mode.rawValue))")
             lines.append("Speed Preset: \(report.currentConfig.speedPreset.localizedDisplayName(chinese: false)) | Step Multiplier: \(String(format: "%.2fx", report.currentConfig.stepSizeMultiplier))")
-            lines.append("Feel Options: PreciseLowSpeed=\(report.currentConfig.preciseLowSpeed) | MomentumBoost=\(report.currentConfig.fastScrollFlywheel) | InstantReverseStop=\(report.currentConfig.instantReverseStop)")
+            lines.append("Feel Options: PreciseLowSpeed=\(report.currentConfig.preciseLowSpeed) | MomentumBoost=\(report.currentConfig.fastScrollFlywheel) | InstantReverseStop=\(report.currentConfig.instantReverseStop) | FreeSpinAdaptiveDamping=\(report.currentConfig.freeSpinAdaptiveDamping)")
+            lines.append("Device Profiles: \(report.currentConfig.deviceProfiles.count) customized\(report.currentConfig.pinnedDeviceKey.map { " (Pinned: \($0))" } ?? "")")
             lines.append("Modifiers & Buttons: ShiftHorizontal=\(report.currentConfig.shiftToHorizontal) | OptionPrecise=\(report.currentConfig.optionToPrecise) | CtrlFastPage=\(report.currentConfig.controlToFastPage) | CmdZoom=\(report.currentConfig.commandToZoom) | SideButtons=\(report.currentConfig.sideButtonsBackForward)")
             if report.currentConfig.excludedBundleIDs.isEmpty {
                 lines.append("Excluded Apps: None")
@@ -798,8 +1111,9 @@ public enum ConfigPersistence {
         backupCorrupted: Bool = false,
         naturalScrollingProvider: () -> Bool = { SystemEnvironmentSupport.isSystemNaturalScrollingEnabled() }
     ) -> WheelGlideConfig {
+        let naturalScrolling = naturalScrollingProvider()
         let smartDefault = WheelGlideConfig(
-            invertMouseScroll: naturalScrollingProvider(),
+            invertMouseScroll: naturalScrolling,
             fastScrollFlywheel: false
         )
         guard FileManager.default.fileExists(atPath: url.path) else {
@@ -808,6 +1122,7 @@ public enum ConfigPersistence {
         do {
             let data = try Data(contentsOf: url)
             let decoder = JSONDecoder()
+            decoder.userInfo[WheelGlideConfig.naturalScrollingUserInfoKey] = naturalScrolling
             let decoded = try decoder.decode(WheelGlideConfig.self, from: data)
             return decoded.normalized()
         } catch {
@@ -821,6 +1136,20 @@ public enum ConfigPersistence {
     @discardableResult
     public static func save(_ config: WheelGlideConfig, to url: URL) -> Bool {
         do {
+            // 高版本配置只读保护：若磁盘上已存在由更新版本写入的配置（configSchemaVersion > currentSchemaVersion），
+            // 拒绝降级覆盖以免抹除未来版本新增字段。
+            if FileManager.default.fileExists(atPath: url.path),
+               let existingData = try? Data(contentsOf: url),
+               let jsonObj = try? JSONSerialization.jsonObject(with: existingData) as? [String: Any],
+               let diskSchema = jsonObj["configSchemaVersion"] as? Int,
+               diskSchema > WheelGlideConfig.currentSchemaVersion
+            {
+                return false
+            }
+            if config.configSchemaVersion > WheelGlideConfig.currentSchemaVersion {
+                return false
+            }
+
             let normalizedConfig = config.normalized()
             let directory = url.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

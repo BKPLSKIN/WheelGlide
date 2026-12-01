@@ -1,6 +1,61 @@
 import CoreGraphics
 import Foundation
 
+// MARK: - 编译期互斥合成相位与线上相位状态
+
+public enum GesturePhase: UInt32, Codable, Equatable, Sendable {
+    case began = 1
+    case changed = 2
+    case ended = 4
+    case cancelled = 8
+    case mayBegin = 128
+}
+
+public enum MomentumPhase: UInt32, Codable, Equatable, Sendable {
+    case begin = 1
+    case continuing = 2
+    case end = 3
+}
+
+/// 编译期保证 `scrollPhase` 与 `momentumPhase` 严格互斥（非法双非零组合在类型层面不可构造）
+public enum SyntheticFramePhase: Codable, Equatable, Sendable {
+    case unphased
+    case gesture(GesturePhase)
+    case momentum(MomentumPhase)
+
+    public var scrollPhaseRaw: UInt32 {
+        if case .gesture(let p) = self { return p.rawValue }
+        return 0
+    }
+
+    public var momentumPhaseRaw: UInt32 {
+        if case .momentum(let p) = self { return p.rawValue }
+        return 0
+    }
+}
+
+/// 已经实际向宿主提交、尚未闭合的线上手势/惯性相位状态
+public enum WirePhaseState: String, Codable, Equatable, Sendable {
+    case idle
+    case gesture
+    case momentum
+}
+
+public enum PixelDropReason: String, Codable, Equatable, Sendable {
+    case crossAxisCatch
+    case reverseBrake
+    case freeSpinCatch
+    case modeOrModifierChange
+    case externalSeal
+}
+
+public enum CrossAxisMomentumPolicy: String, Codable, CaseIterable, Equatable, Sendable {
+    /// 一轴处于惯性阶段时另一轴突发新刻度：先发 `MomentumEnd(0,0)` 截断旧轴残量，紧跟发新轴 `Began`（防 Chromium Mac scroll rails 方向锁死）
+    case catchOtherAxis
+    /// 保留旧轴惯性残量并入新手势（可选供特殊双轴设备使用）
+    case carry
+}
+
 // MARK: - 原始输入与分类结果
 
 public struct RawScrollEventInput: Equatable, Sendable {
@@ -102,6 +157,23 @@ public enum SyntheticEventOutput: Equatable, Sendable {
         keyCode: CGKeyCode,
         flagsRawValue: UInt64
     )
+
+    static func phasedPixel(
+        dy: Int32,
+        dx: Int32,
+        phase: SyntheticFramePhase,
+        isDirectionInverted: Bool,
+        flagsRawValue: UInt64
+    ) -> SyntheticEventOutput {
+        .pixelScroll(
+            pixelY: dy,
+            pixelX: dx,
+            scrollPhaseRaw: phase.scrollPhaseRaw,
+            momentumPhaseRaw: phase.momentumPhaseRaw,
+            isDirectionInverted: isDirectionInverted,
+            flagsRawValue: flagsRawValue
+        )
+    }
 }
 
 public enum SideButtonDisposition: Equatable, Sendable {
@@ -178,7 +250,8 @@ public enum SideButtonRouter {
 
         if commandBracketApps.contains(bundleID) {
             let bracketKey = isBack ? VirtualKeyCode.ansiLeftBracket : VirtualKeyCode.ansiRightBracket
-            return .emitShortcut(keyCode: bracketKey, flagsRawValue: CGEventFlags.maskCommand.rawValue)
+            let flags = CGEventFlags.maskCommand.rawValue
+            return .emitShortcut(keyCode: bracketKey, flagsRawValue: flags)
         }
 
         return .passThrough
@@ -249,7 +322,7 @@ public struct SideButtonStateTracker: Equatable, Sendable {
     }
 }
 
-// MARK: - 滚轮修正核心状态机
+// MARK: - 滚轮修正核心状态机（v1.1：X/Y 双轴独立通道 + 统一互斥相位协调器 + 半帧门防超频）
 
 public struct ScrollEventHandlingOutcome: Equatable, Sendable {
     public let classification: ScrollEventClassification
@@ -262,7 +335,7 @@ public struct ScrollEventHandlingOutcome: Equatable, Sendable {
     public let needsFrameTimer: Bool
 }
 
-public struct ScrollEngineStateMachine: Sendable {
+public struct ScrollEngineStateMachine: Equatable, Sendable {
     /// 64 位自合成事件防重入标识常量（"WHLGLIDE"）
     public static let syntheticUserDataMagic: Int64 = 0x5748_4C47_4C49_4445
     /// 手势期最短保持时长（120ms），越过此阈值后在 `smoothHigh` 模式下移交至 `CGMomentumScrollPhase`
@@ -293,52 +366,277 @@ public struct ScrollEngineStateMachine: Sendable {
         .maskCommand
     ]
 
-    private struct AxisAnimationChannel: Equatable, Sendable {
+    /// 单轴运动学与整数预算状态（维持恒等式：`curve.totalDistance - lastCurvePosition + pendingEarnedFloat + accumulator.remainder == Double(remainingPixels)`）
+    private struct AxisMotionState: Equatable, Sendable {
         var sign: Int = 0
         var curve: ViscousDampingCurve = ViscousDampingCurve(distance: 0, mode: .linear)
         var originTimestamp: Double = 0.0
         var lastCurvePosition: Double = 0.0
+        var pendingEarnedFloat: Double = 0.0
         var targetTotalPixels: Int = 0
         var emittedTotalPixels: Int = 0
 
-        var isActive: Bool {
+        var hasRemainingWork: Bool {
             sign != 0 && targetTotalPixels > emittedTotalPixels && curve.duration > 0
         }
 
         var remainingPixels: Int {
-            guard isActive else { return 0 }
+            guard hasRemainingWork else { return 0 }
             return max(0, targetTotalPixels - emittedTotalPixels)
         }
     }
 
-    private struct ActiveAnimationState: Equatable, Sendable {
-        var mode: ScrollMode
-        var intent: ScrollModifierIntent
-        var vertical: AxisAnimationChannel
-        var horizontal: AxisAnimationChannel
-        var flagsRawValue: UInt64
-        var isDirectionInverted: Bool
+    /// 完全独立的单轴物理通道（Y 轴与 X 轴互不污染累加器首步标志、测速器与飞轮检测器）
+    private struct IndependentAxisChannel: Equatable, Sendable {
+        let axis: ScrollAxis
+        var motion = AxisMotionState()
+        var accumulator = SubPixelAccumulator()
+        var analyzer = TickRateAnalyzer()
+        var freeSpin = FreeSpinDetector()
+        var adaptiveDampingEnabled: Bool = false
+        var totalDroppedSignedPixels: Int = 0
 
-        var hasAnyRemainingWork: Bool {
-            vertical.isActive || horizontal.isActive
+        init(axis: ScrollAxis) {
+            self.axis = axis
+        }
+
+        var hasRemainingWork: Bool {
+            motion.hasRemainingWork
+        }
+
+        var remainingPixels: Int {
+            motion.remainingPixels
+        }
+
+        /// 将旧曲线截至 `timestamp` 已真实走过的浮点位移结转入 `pendingEarnedFloat`
+        mutating func accrueProgress(upTo timestamp: Double) {
+            guard motion.hasRemainingWork else { return }
+            let rawElapsed = timestamp - motion.originTimestamp
+            guard rawElapsed.isFinite else { return }
+            let elapsed = max(0.0, rawElapsed)
+            let sampled = elapsed >= motion.curve.duration
+                ? motion.curve.totalDistance
+                : motion.curve.position(at: elapsed)
+            let monotonicPos = min(motion.curve.totalDistance, max(motion.lastCurvePosition, sampled))
+            let delta = max(0.0, monotonicPos - motion.lastCurvePosition)
+            motion.lastCurvePosition = monotonicPos
+            motion.pendingEarnedFloat += delta
+        }
+
+        /// 丢弃当前未发整数余量并记入审计账（同步复位本轴飞轮状态防残留短阻尼斜坡）
+        mutating func dropRemainingMotion() {
+            let rem = motion.remainingPixels
+            if rem > 0 && motion.sign != 0 {
+                totalDroppedSignedPixels += motion.sign * rem
+            }
+            motion = AxisMotionState()
+            accumulator.reset()
+            freeSpin.reset()
+        }
+
+        /// 反向急停或全局封口：丢弃未发整数余量并彻底重置本轴运动、累加器、拨速与飞轮状态
+        mutating func brakeAndResetAll() {
+            dropRemainingMotion()
+            analyzer.resetAll()
+            freeSpin.reset()
+        }
+
+        /// 手指按停急刹：若原曲线尚未到期，按当前瞬时速度切换至 `(6ms, 16ms)` 急刹曲线；若原曲线已到期则直接交由本帧自然结清封口
+        mutating func applyFingerCatchBrake(at timestamp: Double) {
+            guard motion.hasRemainingWork else { return }
+            let rawElapsed = timestamp - motion.originTimestamp
+            if !rawElapsed.isFinite || rawElapsed >= motion.curve.duration {
+                // 32ms 飞轮短尾曲线本帧已自然到期：绝不再续接 16ms 新曲线拖延封口时刻
+                return
+            }
+
+            accrueProgress(upTo: timestamp)
+            let rem = motion.remainingPixels
+            guard rem > 0 else {
+                dropRemainingMotion()
+                return
+            }
+
+            let elapsed = max(0.0, rawElapsed)
+            let currentVelocity = motion.curve.velocity(at: elapsed)
+            let matchedFloat = ViscousDampingCurve.velocityMatchedDistance(
+                v0: currentVelocity,
+                tau: FreeSpinPhysics.catchBrakeTimeConstant,
+                duration: FreeSpinPhysics.catchBrakeDuration
+            )
+            let earnedAndRem = max(0.0, motion.pendingEarnedFloat + accumulator.remainder)
+            let desiredKeep = Int(ceil(matchedFloat + earnedAndRem))
+            let keepPixels = min(rem, max(1, desiredKeep))
+            let dropped = rem - keepPixels
+
+            if dropped > 0 {
+                totalDroppedSignedPixels += motion.sign * dropped
+            }
+
+            let futureDistance = max(0.0, Double(keepPixels) - motion.pendingEarnedFloat - accumulator.remainder)
+            let brakeCurve = ViscousDampingCurve(
+                distance: max(futureDistance, 1e-6),
+                tau: FreeSpinPhysics.catchBrakeTimeConstant,
+                duration: FreeSpinPhysics.catchBrakeDuration
+            )
+            motion = AxisMotionState(
+                sign: motion.sign,
+                curve: brakeCurve,
+                originTimestamp: timestamp,
+                lastCurvePosition: 0.0,
+                pendingEarnedFloat: motion.pendingEarnedFloat,
+                targetTotalPixels: keepPixels,
+                emittedTotalPixels: 0
+            )
+        }
+    }
+
+    /// 零隐私空闲短期热态种子（用于恢复起录前 `<= 500ms` 内的残留测速、帧门与缩放防抖状态，消除回放假失败）
+    public struct IdleWarmStateSeed: Codable, Equatable, Sendable {
+        public var verticalRateSeed: TickRateAnalyzer.RelativeSeed?
+        public var horizontalRateSeed: TickRateAnalyzer.RelativeSeed?
+        public var nextAllowedRemainingNs: UInt64?
+        public var lastZoomAgeNs: UInt64?
+        public var lastZoomSign: Int
+
+        public init(
+            verticalRateSeed: TickRateAnalyzer.RelativeSeed? = nil,
+            horizontalRateSeed: TickRateAnalyzer.RelativeSeed? = nil,
+            nextAllowedRemainingNs: UInt64? = nil,
+            lastZoomAgeNs: UInt64? = nil,
+            lastZoomSign: Int = 0
+        ) {
+            self.verticalRateSeed = verticalRateSeed
+            self.horizontalRateSeed = horizontalRateSeed
+            self.nextAllowedRemainingNs = nextAllowedRemainingNs
+            self.lastZoomAgeNs = lastZoomAgeNs
+            self.lastZoomSign = lastZoomSign
         }
     }
 
     public private(set) var phaseLifecycle: PhaseLifecycle = .idle
-    public private(set) var tickAnalyzer = TickRateAnalyzer()
-    public private(set) var horizontalTickAnalyzer = TickRateAnalyzer()
-    public private(set) var subPixel = SubPixelAccumulator()
-    public private(set) var horizontalSubPixel = SubPixelAccumulator()
+    public private(set) var crossAxisMomentumPolicy: CrossAxisMomentumPolicy = .catchOtherAxis
 
-    private var activeAnimation: ActiveAnimationState?
-    private var gesturePhaseStartTimestamp: Double = 0.0
+    private var verticalChannel = IndependentAxisChannel(axis: .vertical)
+    private var horizontalChannel = IndependentAxisChannel(axis: .horizontal)
+
+    private var activeMode: ScrollMode?
+    private var activeIntent: ScrollModifierIntent?
+    private var activeFlagsRawValue: UInt64 = 0
+    private var activeIsDirectionInverted: Bool = true
+    private var lastGestureActivityTimestamp: Double = -.infinity
+    private var lastEmittedMotionTimestamp: Double = -.infinity
+    private var nextAllowedMotionTimestamp: Double = -.infinity
+    private var needsHoverTailClosure: Bool = false
     private var lastZoomTimestamp: Double = -1.0
     private var lastZoomSign: Int = 0
 
-    public init() {}
+    public init(crossAxisMomentumPolicy: CrossAxisMomentumPolicy = .catchOtherAxis) {
+        self.crossAxisMomentumPolicy = crossAxisMomentumPolicy
+    }
 
+    public func exportIdleWarmSeed(
+        atMonotonicSeconds anchorMonoSec: Double,
+        atHardwareSeconds anchorHWSec: Double
+    ) -> IdleWarmStateSeed? {
+        let vSeed = verticalChannel.analyzer.exportRelativeSeed(atAnchorSeconds: anchorHWSec)
+        let hSeed = horizontalChannel.analyzer.exportRelativeSeed(atAnchorSeconds: anchorHWSec)
+
+        var nextAllowedRemNs: UInt64?
+        if nextAllowedMotionTimestamp.isFinite && anchorMonoSec.isFinite && nextAllowedMotionTimestamp > anchorMonoSec {
+            let diff = min(nextAllowedMotionTimestamp - anchorMonoSec, 0.100)
+            nextAllowedRemNs = UInt64((diff * 1_000_000_000.0).rounded())
+        }
+
+        var zoomAgeNs: UInt64?
+        if lastZoomTimestamp >= 0, anchorMonoSec.isFinite {
+            let age = anchorMonoSec - lastZoomTimestamp
+            if age >= 0 && age <= Self.minZoomRepeatInterval {
+                zoomAgeNs = UInt64((age * 1_000_000_000.0).rounded())
+            }
+        }
+
+        if vSeed == nil && hSeed == nil && nextAllowedRemNs == nil && zoomAgeNs == nil {
+            return nil
+        }
+        return IdleWarmStateSeed(
+            verticalRateSeed: vSeed,
+            horizontalRateSeed: hSeed,
+            nextAllowedRemainingNs: nextAllowedRemNs,
+            lastZoomAgeNs: zoomAgeNs,
+            lastZoomSign: zoomAgeNs != nil ? lastZoomSign : 0
+        )
+    }
+
+    public mutating func restoreIdleWarmSeed(
+        _ seed: IdleWarmStateSeed?,
+        atMonotonicSeconds anchorMonoSec: Double,
+        atHardwareSeconds anchorHWSec: Double
+    ) {
+        guard let seed else { return }
+        verticalChannel.analyzer.restore(from: seed.verticalRateSeed, anchorSeconds: anchorHWSec)
+        horizontalChannel.analyzer.restore(from: seed.horizontalRateSeed, anchorSeconds: anchorHWSec)
+        if let remNs = seed.nextAllowedRemainingNs {
+            nextAllowedMotionTimestamp = anchorMonoSec + Double(remNs) * 1e-9
+        }
+        if let zAgeNs = seed.lastZoomAgeNs {
+            lastZoomTimestamp = anchorMonoSec - Double(zAgeNs) * 1e-9
+            lastZoomSign = seed.lastZoomSign
+        }
+    }
+
+    // MARK: - 公开状态读取（100% 兼容 v1.0 接口 + v1.1 精确相位与像素账查询）
+
+    public var wirePhase: WirePhaseState {
+        switch phaseLifecycle {
+        case .gestureActive:
+            return .gesture
+        case .momentumActive:
+            return .momentum
+        case .idle, .continuousUnphased, .gesturePendingBegan:
+            return .idle
+        }
+    }
+
+    public var tickAnalyzer: TickRateAnalyzer {
+        verticalChannel.analyzer
+    }
+
+    public var horizontalTickAnalyzer: TickRateAnalyzer {
+        horizontalChannel.analyzer
+    }
+
+    public var subPixel: SubPixelAccumulator {
+        verticalChannel.accumulator
+    }
+
+    public var horizontalSubPixel: SubPixelAccumulator {
+        horizontalChannel.accumulator
+    }
+
+    public var verticalFreeSpinState: FreeSpinDetector.State {
+        verticalChannel.freeSpin.state
+    }
+
+    public var horizontalFreeSpinState: FreeSpinDetector.State {
+        horizontalChannel.freeSpin.state
+    }
+
+    public var totalDroppedSignedPixelsY: Int {
+        verticalChannel.totalDroppedSignedPixels
+    }
+
+    public var totalDroppedSignedPixelsX: Int {
+        horizontalChannel.totalDroppedSignedPixels
+    }
+
+    /// 唯一活跃与停表判据（修复反例 C：只要两轴尚有未发像素、待发 Began、待补尾对，或线上 `wirePhase != .idle`，必须继续驱动帧直至完整闭合！）
     public var isAnimating: Bool {
-        activeAnimation?.hasAnyRemainingWork ?? false
+        verticalChannel.hasRemainingWork
+            || horizontalChannel.hasRemainingWork
+            || wirePhase != .idle
+            || phaseLifecycle == .gesturePendingBegan
+            || needsHoverTailClosure
     }
 
     // MARK: - 1. 离散轴向提取与事件分类快筛
@@ -368,7 +666,7 @@ public struct ScrollEngineStateMachine: Sendable {
         if !config.isEnabled {
             return .engineDisabled
         }
-        // 仅依据真实的连续像素标志、手势/惯性阶段或数位板 ID 判定连续手势（不再把双轴离散轨迹球斜滚误判为触控板！）
+        // 仅依据真实的连续像素标志、手势/惯性阶段或数位板 ID 判定连续手势（不把双轴离散轨迹球斜滚误判为触控板）
         if input.isContinuous != 0
             || input.scrollPhase != 0
             || input.momentumPhase != 0
@@ -402,6 +700,11 @@ public struct ScrollEngineStateMachine: Sendable {
         }
     }
 
+    public static func clampRefreshRate(_ rawHz: Double) -> Double {
+        guard rawHz.isFinite else { return 120.0 }
+        return max(30.0, min(rawHz, 240.0))
+    }
+
     // MARK: - 2. 处理输入滚轮事件
 
     public mutating func handleScrollEvent(
@@ -415,25 +718,7 @@ public struct ScrollEngineStateMachine: Sendable {
         let classification = Self.classify(input, config: config, frontmostBundleID: frontmostBundleID)
 
         switch classification {
-        case .engineDisabled, .passThroughExcludedApp:
-            var sealOutputs: [SyntheticEventOutput] = []
-            if isAnimating || phaseLifecycle != .idle {
-                sealOutputs = cancelAndSealActiveAnimation(emitTwoFingerTap: true)
-            }
-            return ScrollEventHandlingOutcome(
-                classification: classification,
-                shouldSwallowOriginal: false,
-                immediateOutputs: sealOutputs,
-                scheduledTargetPixelsY: 0,
-                scheduledTargetPixelsX: 0,
-                ticksPerSecond: 0.0,
-                wasInstantReverseStop: false,
-                needsFrameTimer: false
-            )
-
-        case .passThroughContinuous:
-            // 双设备混用抢占保护：若外接鼠标平滑动画尚未结束时用户触碰内置触控板，
-            // 立即闭合旧合成手势并停止帧定时器，绝不让两条手势流交错灌入同一宿主窗口！
+        case .engineDisabled, .passThroughExcludedApp, .passThroughContinuous:
             var sealOutputs: [SyntheticEventOutput] = []
             if isAnimating || phaseLifecycle != .idle {
                 sealOutputs = cancelAndSealActiveAnimation(emitTwoFingerTap: true)
@@ -481,8 +766,9 @@ public struct ScrollEngineStateMachine: Sendable {
         viewportHeight: Double,
         viewportWidth: Double
     ) -> ScrollEventHandlingOutcome {
+        let now = input.timestampSeconds
         let rawFlags = CGEventFlags(rawValue: input.flagsRawValue)
-        // 净化低 16 位硬件设备修饰位（如 NX_DEVICELSHIFTKEYMASK = 0x02），仅保留标准设备无关修饰键掩码
+        // 净化低 16 位硬件设备修饰位，仅保留标准设备无关修饰键掩码
         var flags = rawFlags.intersection(Self.preservedStandardModifierMask)
 
         let rawSignY = Self.discreteAxisSign(
@@ -496,10 +782,19 @@ public struct ScrollEngineStateMachine: Sendable {
             fixedPt: input.fixedPtDeltaAxis2
         )
 
-        var effectiveSignY = config.invertMouseScroll ? -rawSignY : rawSignY
-        var effectiveSignX = config.invertMouseScroll ? -rawSignX : rawSignX
+        // 1. 按物理输入源独立判定极性：
+        // - 主垂直轮 Axis1 服从 `invertMouseScroll`；
+        // - 独立水平拇指轮 Axis2 服从 `invertHorizontalScroll`；
+        // - `Shift + 纯 Axis1 -> X` 因手指拨的是主垂直轮，极性服从 `invertMouseScroll` 并剥离 `Shift`！
+        var effectiveSignY = rawSignY != 0
+            ? (config.invertMouseScroll ? -rawSignY : rawSignY)
+            : 0
+        var effectiveSignX = rawSignX != 0
+            ? (config.invertHorizontalScroll ? -rawSignX : rawSignX)
+            : 0
+        var xInputSource: WheelInputSourceKind = .horizontalThumbwheel
 
-        // 1. 纯 Command + 纯垂直滚轮 -> 应用缩放快捷键 (⌘= / ⌘-)
+        // 2. 纯 Command + 纯垂直滚轮 -> 应用缩放快捷键 (⌘= / ⌘-)
         if config.commandToZoom
             && rawSignY != 0
             && rawSignX == 0
@@ -509,14 +804,14 @@ public struct ScrollEngineStateMachine: Sendable {
         {
             var outputs = cancelAndSealActiveAnimation(emitTwoFingerTap: true)
             let directionChanged = (effectiveSignY != lastZoomSign)
-            let timeReset = (input.timestampSeconds < lastZoomTimestamp)
-            let elapsedSinceZoom = input.timestampSeconds - lastZoomTimestamp
+            let timeReset = (now < lastZoomTimestamp)
+            let elapsedSinceZoom = now - lastZoomTimestamp
             if lastZoomTimestamp < 0
                 || directionChanged
                 || timeReset
                 || elapsedSinceZoom >= Self.minZoomRepeatInterval
             {
-                lastZoomTimestamp = input.timestampSeconds
+                lastZoomTimestamp = now
                 lastZoomSign = effectiveSignY
                 let zoomKey = effectiveSignY > 0 ? VirtualKeyCode.ansiEqualPlus : VirtualKeyCode.ansiMinus
                 var zoomFlags = CGEventFlags.maskCommand
@@ -540,14 +835,15 @@ public struct ScrollEngineStateMachine: Sendable {
             )
         }
 
-        // 2. Shift + 纯垂直滚轮横向重定向（原生水平滚轮 Axis2 不误剥 Shift 修饰位）
+        // 3. Shift + 纯垂直滚轮横向重定向（极性沿用主垂直轮 `effectiveSignY`，原生 Axis2 不剥 Shift）
         if rawSignY != 0 && rawSignX == 0 && config.shiftToHorizontal && rawFlags.contains(.maskShift) {
             effectiveSignX = effectiveSignY
             effectiveSignY = 0
+            xInputSource = .shiftRedirectedVertical
             flags.remove(.maskShift)
         }
 
-        // Option 精滚与 Control 半屏快滚明确互斥优先级
+        // 4. Option 精滚与 Control 半屏快滚互斥优先级
         let optionPreciseActive: Bool
         let controlFastPageActive: Bool
         let currentIntent: ScrollModifierIntent
@@ -568,86 +864,139 @@ public struct ScrollEngineStateMachine: Sendable {
             currentIntent = .normal
         }
 
-        // 3. 检测动画运行中的模式切换、意图切换或同轴反向急停（Instant Reverse Stop）
         var preOutputs: [SyntheticEventOutput] = []
-        if let currentAnim = activeAnimation, currentAnim.hasAnyRemainingWork {
-            let reversedY = (effectiveSignY != 0 && currentAnim.vertical.isActive && currentAnim.vertical.sign != effectiveSignY)
-            let reversedX = (effectiveSignX != 0 && currentAnim.horizontal.isActive && currentAnim.horizontal.sign != effectiveSignX)
+        var didInstantReverseBrake = false
 
-            if currentAnim.mode != config.mode || currentAnim.intent != currentIntent {
+        // 5. 若模式、消费后意图或修饰键语义发生切换，先封口旧段并清空双轴
+        if isAnimating {
+            let modeChanged = (activeMode != nil && activeMode != config.mode)
+            let intentChanged = (activeIntent != nil && activeIntent != currentIntent)
+            let flagsChanged = (activeMode != nil && activeFlagsRawValue != flags.rawValue)
+            if modeChanged || intentChanged || flagsChanged {
                 preOutputs.append(contentsOf: cancelAndSealActiveAnimation(emitTwoFingerTap: true))
-            } else if reversedY || reversedX {
-                let sealPackets = cancelAndSealActiveAnimation(emitTwoFingerTap: true)
-                if config.instantReverseStop {
+            }
+        }
+
+        // 6. 单轴独立反向急停判定（修复反例 B：按输入前快照逐轴独立急停，绝不误杀同包或仍在滑行的另一轴！）
+        let vertWasActive = verticalChannel.hasRemainingWork
+        let horizWasActive = horizontalChannel.hasRemainingWork
+        let reversedY = (effectiveSignY != 0 && vertWasActive && verticalChannel.motion.sign != effectiveSignY)
+        let reversedX = (effectiveSignX != 0 && horizWasActive && horizontalChannel.motion.sign != effectiveSignX)
+
+        if reversedY || reversedX {
+            if config.instantReverseStop {
+                if reversedY {
+                    verticalChannel.brakeAndResetAll()
+                    effectiveSignY = 0
+                    didInstantReverseBrake = true
+                }
+                if reversedX {
+                    horizontalChannel.brakeAndResetAll()
+                    effectiveSignX = 0
+                    didInstantReverseBrake = true
+                }
+
+                let survivorExists = verticalChannel.hasRemainingWork
+                    || horizontalChannel.hasRemainingWork
+                    || effectiveSignY != 0
+                    || effectiveSignX != 0
+
+                if !survivorExists {
+                    // 唯一活跃轴（或双轴同时）反向刹停 -> 发出完整全局封口序列并回到 .idle
+                    preOutputs.append(contentsOf: cancelAndSealActiveAnimation(emitTwoFingerTap: true))
                     return ScrollEventHandlingOutcome(
                         classification: .interceptDiscrete(rawDirection: primaryRawDirection),
                         shouldSwallowOriginal: true,
-                        immediateOutputs: sealPackets,
+                        immediateOutputs: preOutputs,
                         scheduledTargetPixelsY: 0,
                         scheduledTargetPixelsX: 0,
                         ticksPerSecond: 0.0,
                         wasInstantReverseStop: true,
                         needsFrameTimer: false
                     )
-                } else {
-                    preOutputs.append(contentsOf: sealPackets)
+                }
+
+                if effectiveSignY == 0 && effectiveSignX == 0 {
+                    // 反向轴已原地清空，另一轴仍在继续滑行 -> 不发全局封口包，保持帧定时器驱动幸存轴
+                    return ScrollEventHandlingOutcome(
+                        classification: .interceptDiscrete(rawDirection: primaryRawDirection),
+                        shouldSwallowOriginal: true,
+                        immediateOutputs: preOutputs,
+                        scheduledTargetPixelsY: 0,
+                        scheduledTargetPixelsX: 0,
+                        ticksPerSecond: 0.0,
+                        wasInstantReverseStop: true,
+                        needsFrameTimer: isAnimating
+                    )
+                }
+            } else {
+                // instantReverseStop == false：清空反向轴旧余量，允许本次输入直接在新方向上重起
+                if reversedY {
+                    verticalChannel.brakeAndResetAll()
+                }
+                if reversedX {
+                    horizontalChannel.brakeAndResetAll()
+                }
+                if !verticalChannel.hasRemainingWork && !horizontalChannel.hasRemainingWork && wirePhase != .idle {
+                    preOutputs.append(contentsOf: sealWirePhaseOnly(emitTwoFingerTap: true))
                 }
             }
         }
 
-        // 4. 基于硬件时间戳测量每轴 EWMA 拨速并计算目标步幅像素
+        let vertWasReverseRestart = (!config.instantReverseStop && reversedY)
+        let horizWasReverseRestart = (!config.instantReverseStop && reversedX)
+
+        // 7. Linear 即时步进模式（单包直接发射，支持单轴与双轴同时输出）
         let hwTimestamp = input.effectiveHardwareTimestampSeconds
-        let safeHeight = (viewportHeight.isFinite && viewportHeight > 0) ? viewportHeight : 1080.0
-        let safeWidth = (viewportWidth.isFinite && viewportWidth > 0) ? viewportWidth : 1920.0
+        let safeHeight = (viewportHeight.isFinite && viewportHeight > 0) ? min(viewportHeight, 1_000_000.0) : 1080.0
+        let safeWidth = (viewportWidth.isFinite && viewportWidth > 0) ? min(viewportWidth, 1_000_000.0) : 1920.0
+        let safeHz = Self.clampRefreshRate(frameRateHz)
 
-        var pxTickY = 0
-        var pxTickX = 0
-        var reportedRate = 0.0
-
-        if effectiveSignY != 0 {
-            let dirY = ScrollDirection(axis: .vertical, sign: effectiveSignY)
-            let analysisY = tickAnalyzer.recordTick(direction: dirY, timestamp: hwTimestamp, mode: config.mode)
-            pxTickY = ScrollSensitivityModel.targetPixelsForTick(
-                config: config,
-                analysis: analysisY,
-                axis: .vertical,
-                optionPreciseOverride: optionPreciseActive,
-                controlFastPageOverride: controlFastPageActive,
-                viewportDimension: safeHeight
-            )
-            reportedRate = max(reportedRate, analysisY.ticksPerSecond)
-        }
-
-        if effectiveSignX != 0 {
-            let dirX = ScrollDirection(axis: .horizontal, sign: effectiveSignX)
-            let analysisX = horizontalTickAnalyzer.recordTick(direction: dirX, timestamp: hwTimestamp, mode: config.mode)
-            pxTickX = ScrollSensitivityModel.targetPixelsForTick(
-                config: config,
-                analysis: analysisX,
-                axis: .horizontal,
-                optionPreciseOverride: optionPreciseActive,
-                controlFastPageOverride: controlFastPageActive,
-                viewportDimension: safeWidth
-            )
-            reportedRate = max(reportedRate, analysisX.ticksPerSecond)
-        }
-
-        // 5. Linear 即时步进模式（单包直接发射，支持单轴与双轴同时输出）
         if config.mode == .linear {
             if isAnimating || phaseLifecycle != .idle {
                 preOutputs.append(contentsOf: cancelAndSealActiveAnimation(emitTwoFingerTap: true))
             }
+            var pxTickY = 0
+            var pxTickX = 0
+            var reportedRate = 0.0
+
+            if effectiveSignY != 0 {
+                let dirY = ScrollDirection(axis: .vertical, sign: effectiveSignY)
+                let analysisY = verticalChannel.analyzer.recordTick(direction: dirY, timestamp: hwTimestamp, mode: .linear)
+                pxTickY = ScrollSensitivityModel.targetPixelsForTick(
+                    config: config,
+                    analysis: analysisY,
+                    axis: .vertical,
+                    optionPreciseOverride: optionPreciseActive,
+                    controlFastPageOverride: controlFastPageActive,
+                    viewportDimension: safeHeight
+                )
+                reportedRate = max(reportedRate, analysisY.ticksPerSecond)
+            }
+            if effectiveSignX != 0 {
+                let dirX = ScrollDirection(axis: .horizontal, sign: effectiveSignX)
+                let analysisX = horizontalChannel.analyzer.recordTick(direction: dirX, timestamp: hwTimestamp, mode: .linear)
+                pxTickX = ScrollSensitivityModel.targetPixelsForTick(
+                    config: config,
+                    analysis: analysisX,
+                    axis: .horizontal,
+                    optionPreciseOverride: optionPreciseActive,
+                    controlFastPageOverride: controlFastPageActive,
+                    viewportDimension: safeWidth
+                )
+                reportedRate = max(reportedRate, analysisX.ticksPerSecond)
+            }
+
             let signedY = Int32(clamping: effectiveSignY * pxTickY)
             let signedX = Int32(clamping: effectiveSignX * pxTickX)
-            let packet = SyntheticEventOutput.lineScroll(
+            preOutputs.append(.lineScroll(
                 pixelY: signedY,
                 pixelX: signedX,
                 lineY: Self.computeLineDelta(fromPixels: signedY),
                 lineX: Self.computeLineDelta(fromPixels: signedX),
                 isDirectionInverted: config.invertMouseScroll,
                 flagsRawValue: flags.rawValue
-            )
-            preOutputs.append(packet)
+            ))
             return ScrollEventHandlingOutcome(
                 classification: .interceptDiscrete(rawDirection: primaryRawDirection),
                 shouldSwallowOriginal: true,
@@ -655,107 +1004,140 @@ public struct ScrollEngineStateMachine: Sendable {
                 scheduledTargetPixelsY: signedY,
                 scheduledTargetPixelsX: signedX,
                 ticksPerSecond: reportedRate,
-                wasInstantReverseStop: false,
+                wasInstantReverseStop: didInstantReverseBrake,
                 needsFrameTimer: false
             )
         }
 
-        // 6. 平滑模式（smoothRegular / smoothHigh）：维护原生阶段机并施加 2.5x 视口防暴冲硬上限
-        let wasIdleBeforeTick = !isAnimating
+        // 8. 平滑模式（smoothRegular / smoothHigh）相位状态转换与跨轴惯性重入（catchOtherAxis）
+        let wasCompletelyIdle = !verticalChannel.hasRemainingWork
+            && !horizontalChannel.hasRemainingWork
+            && wirePhase == .idle
+            && phaseLifecycle != .gesturePendingBegan
+
+        var reenteredFromMomentum = false
+
         if config.mode == .smoothRegular {
-            if phaseLifecycle == .gestureActive || phaseLifecycle == .momentumActive {
-                preOutputs.append(contentsOf: cancelAndSealActiveAnimation(emitTwoFingerTap: true))
-            }
-            if wasIdleBeforeTick || phaseLifecycle == .idle {
-                subPixel.reset()
-                horizontalSubPixel.reset()
+            if wirePhase != .idle {
+                preOutputs.append(contentsOf: sealWirePhaseOnly(emitTwoFingerTap: true))
             }
             phaseLifecycle = .continuousUnphased
         } else {
             switch phaseLifecycle {
             case .momentumActive:
-                // 惯性中途同向续拨：先发 MomentumPhase = .end(3), delta=(0,0) 闭合旧惯性，再重起 Gesture .began(1)
-                preOutputs.append(.pixelScroll(
-                    pixelY: 0,
-                    pixelX: 0,
-                    scrollPhaseRaw: 0,
-                    momentumPhaseRaw: CGMomentumScrollPhase.end.rawValue,
+                // 惯性阶段重入：先发 (0, 0, MomentumEnd) 闭合旧惯性
+                preOutputs.append(.phasedPixel(
+                    dy: 0,
+                    dx: 0,
+                    phase: .momentum(.end),
                     isDirectionInverted: config.invertMouseScroll,
                     flagsRawValue: 0
                 ))
+                needsHoverTailClosure = true
+                reenteredFromMomentum = true
                 phaseLifecycle = .gesturePendingBegan
-                gesturePhaseStartTimestamp = input.timestampSeconds
-                subPixel.prepareForNewGestureKeepingRemainder()
-                horizontalSubPixel.prepareForNewGestureKeepingRemainder()
+
+                // 跨轴惯性重入（catchOtherAxis）：仅当另一轴发生真正跨轴新起拨时截断旧惯性轴残量；
+                // 若关闭了急停且仅单轴同轴反向重起，保护另一条未受反向影响的滑行轴不被误杀！
+                if crossAxisMomentumPolicy == .catchOtherAxis {
+                    if effectiveSignY == 0 && verticalChannel.hasRemainingWork && !horizWasReverseRestart {
+                        verticalChannel.dropRemainingMotion()
+                    }
+                    if effectiveSignX == 0 && horizontalChannel.hasRemainingWork && !vertWasReverseRestart {
+                        horizontalChannel.dropRemainingMotion()
+                    }
+                }
+
+                // 关键修复反例 A：仅对本次实际收到输入的轴标记新手势首帧，绝不篡改未触碰轴的 isFirstStepInCycle！
+                if effectiveSignY != 0 {
+                    verticalChannel.accumulator.prepareForNewGestureKeepingRemainder()
+                }
+                if effectiveSignX != 0 {
+                    horizontalChannel.accumulator.prepareForNewGestureKeepingRemainder()
+                }
 
             case .idle, .continuousUnphased:
                 phaseLifecycle = .gesturePendingBegan
-                gesturePhaseStartTimestamp = input.timestampSeconds
-                subPixel.reset()
-                horizontalSubPixel.reset()
 
             case .gesturePendingBegan, .gestureActive:
-                gesturePhaseStartTimestamp = input.timestampSeconds
+                break
             }
+            lastGestureActivityTimestamp = max(lastGestureActivityTimestamp, now)
         }
 
-        let safeHz = max(30.0, min(frameRateHz.isFinite ? frameRateHz : 120.0, 480.0))
-        let firstFrameDt = 1.0 / safeHz
+        activeMode = config.mode
+        activeIntent = currentIntent
+        activeFlagsRawValue = flags.rawValue
+        activeIsDirectionInverted = config.invertMouseScroll
+
+        // 9. 共享运动帧门防超频判定（nextAllowedMotionTimestamp 统一覆盖离散输入直发与帧定时器，修复 P1-1 & 反例 E）：
+        // - `gesturePendingBegan`（含静止冷启与 `momentum` 重入）及 `smoothRegular` 冷启永远 0ms 直发；
+        // - 持续期内未过 `nextAllowedMotionTimestamp` 的密集输入仅入账更新曲线，交由到期帧合成为二维单包！
+        let willEmitImmediately: Bool
+        if phaseLifecycle == .gesturePendingBegan || reenteredFromMomentum || wasCompletelyIdle {
+            willEmitImmediately = true
+        } else if !nextAllowedMotionTimestamp.isFinite {
+            willEmitImmediately = true
+        } else {
+            willEmitImmediately = now >= nextAllowedMotionTimestamp
+        }
+
+        // 10. 逐轴独立测速、自由飞轮自适应短阻尼计算与零偷跑曲线重定
         let maxTotalY = max(1, Int((Self.maxPendingViewportMultiple * safeHeight).rounded(.down)))
         let maxTotalX = max(1, Int((Self.maxPendingViewportMultiple * safeWidth).rounded(.down)))
 
-        var nextVert = activeAnimation?.vertical ?? AxisAnimationChannel()
+        let adaptiveAllowed = config.freeSpinAdaptiveDamping
+            && !optionPreciseActive
+            && !controlFastPageActive
+
         var scheduledY: Int32 = 0
-        if effectiveSignY != 0 {
-            let remY = nextVert.remainingPixels
-            let clampedNewTotalY = min(remY + pxTickY, maxTotalY)
-            let acceptedDeltaY = max(0, clampedNewTotalY - remY)
-            scheduledY = Int32(clamping: effectiveSignY * acceptedDeltaY)
-            if !nextVert.isActive {
-                subPixel.markNewImpulseIfIdle(currentlyAnimating: false)
-            }
-            nextVert = AxisAnimationChannel(
-                sign: effectiveSignY,
-                curve: ViscousDampingCurve(distance: Double(clampedNewTotalY), mode: config.mode),
-                originTimestamp: input.timestampSeconds - firstFrameDt,
-                lastCurvePosition: 0.0,
-                targetTotalPixels: clampedNewTotalY,
-                emittedTotalPixels: 0
-            )
-        }
-
-        var nextHoriz = activeAnimation?.horizontal ?? AxisAnimationChannel()
         var scheduledX: Int32 = 0
-        if effectiveSignX != 0 {
-            let remX = nextHoriz.remainingPixels
-            let clampedNewTotalX = min(remX + pxTickX, maxTotalX)
-            let acceptedDeltaX = max(0, clampedNewTotalX - remX)
-            scheduledX = Int32(clamping: effectiveSignX * acceptedDeltaX)
-            if !nextHoriz.isActive {
-                horizontalSubPixel.markNewImpulseIfIdle(currentlyAnimating: false)
-            }
-            nextHoriz = AxisAnimationChannel(
-                sign: effectiveSignX,
-                curve: ViscousDampingCurve(distance: Double(clampedNewTotalX), mode: config.mode),
-                originTimestamp: input.timestampSeconds - firstFrameDt,
-                lastCurvePosition: 0.0,
-                targetTotalPixels: clampedNewTotalX,
-                emittedTotalPixels: 0
+        var reportedRate = 0.0
+
+        if effectiveSignY != 0 {
+            let (acceptedY, rateY) = Self.scheduleImpulseOnChannel(
+                &verticalChannel,
+                effectiveSign: effectiveSignY,
+                sourceKind: .verticalWheel,
+                now: now,
+                hwTimestamp: hwTimestamp,
+                config: config,
+                adaptiveAllowed: adaptiveAllowed,
+                optionPreciseActive: optionPreciseActive,
+                controlFastPageActive: controlFastPageActive,
+                viewportDimension: safeHeight,
+                maxPendingPixels: maxTotalY,
+                safeHz: safeHz,
+                willEmitImmediately: willEmitImmediately
             )
+            scheduledY = acceptedY
+            reportedRate = max(reportedRate, rateY)
         }
 
-        activeAnimation = ActiveAnimationState(
-            mode: config.mode,
-            intent: currentIntent,
-            vertical: nextVert,
-            horizontal: nextHoriz,
-            flagsRawValue: flags.rawValue,
-            isDirectionInverted: config.invertMouseScroll
-        )
+        if effectiveSignX != 0 {
+            let (acceptedX, rateX) = Self.scheduleImpulseOnChannel(
+                &horizontalChannel,
+                effectiveSign: effectiveSignX,
+                sourceKind: xInputSource,
+                now: now,
+                hwTimestamp: hwTimestamp,
+                config: config,
+                adaptiveAllowed: adaptiveAllowed,
+                optionPreciseActive: optionPreciseActive,
+                controlFastPageActive: controlFastPageActive,
+                viewportDimension: safeWidth,
+                maxPendingPixels: maxTotalX,
+                safeHz: safeHz,
+                willEmitImmediately: willEmitImmediately
+            )
+            scheduledX = acceptedX
+            reportedRate = max(reportedRate, rateX)
+        }
 
-        // 立即推进首帧，确保 0 启动延迟发出首帧非零像素（及 .began 阶段）
-        let firstFrameOutputs = stepFrame(at: input.timestampSeconds)
-        preOutputs.append(contentsOf: firstFrameOutputs)
+        if willEmitImmediately {
+            let immediateFrames = stepFrame(at: now, frameRateHz: safeHz)
+            preOutputs.append(contentsOf: immediateFrames)
+        }
 
         return ScrollEventHandlingOutcome(
             classification: .interceptDiscrete(rawDirection: primaryRawDirection),
@@ -764,245 +1146,442 @@ public struct ScrollEngineStateMachine: Sendable {
             scheduledTargetPixelsY: scheduledY,
             scheduledTargetPixelsX: scheduledX,
             ticksPerSecond: reportedRate,
-            wasInstantReverseStop: false,
+            wasInstantReverseStop: didInstantReverseBrake,
             needsFrameTimer: isAnimating
         )
     }
 
-    // MARK: - 3. 帧驱动步进（支持双轴正交亚像素守恒步进）
+    private static func scheduleImpulseOnChannel(
+        _ channel: inout IndependentAxisChannel,
+        effectiveSign: Int,
+        sourceKind: WheelInputSourceKind,
+        now: Double,
+        hwTimestamp: Double,
+        config: WheelGlideConfig,
+        adaptiveAllowed: Bool,
+        optionPreciseActive: Bool,
+        controlFastPageActive: Bool,
+        viewportDimension: Double,
+        maxPendingPixels: Int,
+        safeHz: Double,
+        willEmitImmediately: Bool
+    ) -> (acceptedSignedPixels: Int32, reportedRate: Double) {
+        let dir = ScrollDirection(axis: channel.axis, sign: effectiveSign)
+        let analysis = channel.analyzer.recordTick(direction: dir, timestamp: hwTimestamp, mode: config.mode)
 
-    public mutating func stepFrame(at timestamp: Double) -> [SyntheticEventOutput] {
-        guard var anim = activeAnimation, anim.hasAnyRemainingWork else {
-            activeAnimation = nil
+        channel.adaptiveDampingEnabled = adaptiveAllowed
+        if adaptiveAllowed {
+            channel.freeSpin.recordTick(sign: effectiveSign, source: sourceKind, at: now)
+        } else {
+            channel.freeSpin.reset()
+        }
+
+        let freeSpinEngagement = adaptiveAllowed ? channel.freeSpin.engagement(at: now) : 0.0
+        let freeSpinWeight = adaptiveAllowed ? channel.freeSpin.interpolationWeight(at: now) : 0.0
+
+        // 自由飞轮激活时强制关闭连刷倍增（防 3x 叠加暴冲）
+        var effectiveStepConfig = config
+        if freeSpinEngagement > 0.01 {
+            effectiveStepConfig.fastScrollFlywheel = false
+        }
+
+        var pxTick = ScrollSensitivityModel.targetPixelsForTick(
+            config: effectiveStepConfig,
+            analysis: analysis,
+            axis: channel.axis,
+            optionPreciseOverride: optionPreciseActive,
+            controlFastPageOverride: controlFastPageActive,
+            viewportDimension: viewportDimension
+        )
+
+        if adaptiveAllowed && freeSpinEngagement > 0.01 {
+            let gain = FreeSpinPhysics.velocitySoftCapGain(
+                frequency: channel.freeSpin.effectiveFrequency,
+                normalStepPixels: Double(pxTick),
+                preset: config.speedPreset,
+                preciseLowSpeed: config.preciseLowSpeed,
+                stepSizeMultiplier: config.stepSizeMultiplier,
+                engagement: freeSpinEngagement
+            )
+            pxTick = max(1, Int((Double(pxTick) * gain).rounded()))
+        }
+
+        let wasChannelActive = channel.hasRemainingWork
+        if wasChannelActive {
+            // 先按真实当前时间 `now` 结算旧曲线已走过的浮点位移（不白送整帧 firstFrameDt！）
+            channel.accrueProgress(upTo: now)
+        } else {
+            channel.accumulator.markNewImpulseIfIdle(currentlyAnimating: false)
+        }
+
+        let prevRemaining = channel.remainingPixels
+        let retainedOldRemaining = min(prevRemaining, maxPendingPixels)
+        let shrunkByViewport = prevRemaining - retainedOldRemaining
+        if shrunkByViewport > 0 {
+            // 跨屏移入更小视口导致旧未发余额超出新 2.5x 视口上限时，如实记入显式丢弃账，严防静默少账！
+            channel.totalDroppedSignedPixels += effectiveSign * shrunkByViewport
+        }
+        let clampedNewTotal = min(retainedOldRemaining + pxTick, maxPendingPixels)
+        let acceptedDelta = max(0, clampedNewTotal - retainedOldRemaining)
+        if shrunkByViewport > 0 {
+            let maxEarned = max(0.0, Double(clampedNewTotal) - max(0.0, channel.accumulator.remainder))
+            channel.motion.pendingEarnedFloat = min(channel.motion.pendingEarnedFloat, maxEarned)
+        }
+        let signedAccepted = Int32(clamping: effectiveSign * acceptedDelta)
+
+        let (tau, duration) = FreeSpinPhysics.interpolatedCurveParameters(
+            for: config.mode,
+            weight: freeSpinWeight
+        )
+
+        // 仅当该轴原本完全静止且本次立即发首帧时，赋予一个帧周期的首步采样起点确保 0ms 首帧非零；
+        // 热态续拨或被半帧门节流等待定时器时，曲线严格从真实 `now` 起算，彻底根除高频偷跑！
+        let originTime: Double
+        if !wasChannelActive && willEmitImmediately {
+            originTime = now - (1.0 / safeHz)
+        } else {
+            originTime = now
+        }
+
+        let futureCurveDistance = max(
+            0.0,
+            Double(clampedNewTotal) - channel.motion.pendingEarnedFloat - channel.accumulator.remainder
+        )
+        let curve = ViscousDampingCurve(
+            distance: max(futureCurveDistance, clampedNewTotal > 0 ? 1e-6 : 0.0),
+            tau: tau,
+            duration: duration
+        )
+
+        channel.motion = AxisMotionState(
+            sign: effectiveSign,
+            curve: curve,
+            originTimestamp: originTime,
+            lastCurvePosition: 0.0,
+            pendingEarnedFloat: channel.motion.pendingEarnedFloat,
+            targetTotalPixels: clampedNewTotal,
+            emittedTotalPixels: 0
+        )
+
+        let reportedRate = max(analysis.ticksPerSecond, adaptiveAllowed ? channel.freeSpin.effectiveFrequency : 0.0)
+        return (signedAccepted, reportedRate)
+    }
+
+    // MARK: - 3. 帧驱动步进（双轴正交亚像素守恒 + 手指按停急刹 + 1px 微步完整闭合）
+
+    public mutating func stepFrame(at timestamp: Double, frameRateHz: Double = 120.0) -> [SyntheticEventOutput] {
+        let safeHz = Self.clampRefreshRate(frameRateHz)
+        guard isAnimating else {
             return []
         }
 
-        let (stepSignedY, vertFinished) = Self.advanceChannel(
-            &anim.vertical,
-            accumulator: &subPixel,
-            at: timestamp
-        )
-        let (stepSignedX, horizFinished) = Self.advanceChannel(
-            &anim.horizontal,
-            accumulator: &horizontalSubPixel,
-            at: timestamp
-        )
+        // 0. 共享帧门守卫（修复 P1-1）：若非待发 Began、尚有在途运动且两轴均未到达曲线终点，
+        //    早于 `nextAllowedMotionTimestamp` 唤醒的旧定时器帧跳过发射，杜绝 1ms/2.3ms 寄生双包！
+        let hasActiveMotion = verticalChannel.hasRemainingWork || horizontalChannel.hasRemainingWork
+        if hasActiveMotion,
+           phaseLifecycle != .gesturePendingBegan,
+           timestamp.isFinite,
+           nextAllowedMotionTimestamp.isFinite,
+           timestamp < nextAllowedMotionTimestamp
+        {
+            let vertAtHorizon = !verticalChannel.hasRemainingWork
+                || (timestamp - verticalChannel.motion.originTimestamp) >= verticalChannel.motion.curve.duration
+            let horizAtHorizon = !horizontalChannel.hasRemainingWork
+                || (timestamp - horizontalChannel.motion.originTimestamp) >= horizontalChannel.motion.curve.duration
+            if !vertAtHorizon && !horizAtHorizon {
+                return []
+            }
+        }
 
+        // 1. 自由飞轮手指按停检测（飞轮态下间隙突超 clamp(2.5/f + 12ms, 24ms, 48ms) 且原曲线尚未到期时切急刹曲线）
+        if verticalChannel.adaptiveDampingEnabled && verticalChannel.hasRemainingWork {
+            if (timestamp - verticalChannel.motion.originTimestamp) < verticalChannel.motion.curve.duration,
+               verticalChannel.freeSpin.pollFingerCatch(at: timestamp)
+            {
+                verticalChannel.applyFingerCatchBrake(at: timestamp)
+            }
+        }
+        if horizontalChannel.adaptiveDampingEnabled && horizontalChannel.hasRemainingWork {
+            if (timestamp - horizontalChannel.motion.originTimestamp) < horizontalChannel.motion.curve.duration,
+               horizontalChannel.freeSpin.pollFingerCatch(at: timestamp)
+            {
+                horizontalChannel.applyFingerCatchBrake(at: timestamp)
+            }
+        }
+
+        // 2. 分别推进 Y 轴与 X 轴
+        let (stepSignedY, vertFinished) = Self.advanceChannel(&verticalChannel, at: timestamp)
+        let (stepSignedX, horizFinished) = Self.advanceChannel(&horizontalChannel, at: timestamp)
         let allFinished = vertFinished && horizFinished
 
-        // 中间零帧跳过不发（严禁在 Began/Changed 发送 (0,0) 清零宿主惯性初速）
+        // 中间零帧跳过不发（严禁在 Began/Changed 发送 (0,0) 清零宿主惯性速度）
         if !allFinished && stepSignedY == 0 && stepSignedX == 0 {
-            activeAnimation = anim
             return []
         }
 
         var outputs: [SyntheticEventOutput] = []
+        let isInverted = activeIsDirectionInverted
+        let flags = activeFlagsRawValue
 
         if stepSignedY != 0 || stepSignedX != 0 {
             switch phaseLifecycle {
             case .idle, .continuousUnphased:
-                outputs.append(.pixelScroll(
-                    pixelY: stepSignedY,
-                    pixelX: stepSignedX,
-                    scrollPhaseRaw: 0,
-                    momentumPhaseRaw: CGMomentumScrollPhase.none.rawValue,
-                    isDirectionInverted: anim.isDirectionInverted,
-                    flagsRawValue: anim.flagsRawValue
+                outputs.append(.phasedPixel(
+                    dy: stepSignedY,
+                    dx: stepSignedX,
+                    phase: .unphased,
+                    isDirectionInverted: isInverted,
+                    flagsRawValue: flags
                 ))
 
             case .gesturePendingBegan:
                 phaseLifecycle = .gestureActive
-                outputs.append(.pixelScroll(
-                    pixelY: stepSignedY,
-                    pixelX: stepSignedX,
-                    scrollPhaseRaw: CGScrollPhase.began.rawValue,
-                    momentumPhaseRaw: CGMomentumScrollPhase.none.rawValue,
-                    isDirectionInverted: anim.isDirectionInverted,
-                    flagsRawValue: anim.flagsRawValue
+                needsHoverTailClosure = false
+                outputs.append(.phasedPixel(
+                    dy: stepSignedY,
+                    dx: stepSignedX,
+                    phase: .gesture(.began),
+                    isDirectionInverted: isInverted,
+                    flagsRawValue: flags
                 ))
 
             case .gestureActive:
-                let gestureElapsed = max(0.0, timestamp - gesturePhaseStartTimestamp)
-                // 仅当动画尚未到达终点（!allFinished）且越过 120ms 手势窗口时才转入 Momentum，
-                // 避免迟到尾帧在同一批次连发 Ended -> MomentumBegin -> MomentumEnd！
+                let gestureElapsed = lastGestureActivityTimestamp.isFinite
+                    ? max(0.0, timestamp - lastGestureActivityTimestamp)
+                    : 0.0
+                // 仅当动画尚未到达终点（!allFinished）且越过 120ms 手势窗口时转入 Momentum
                 let shouldTransitionToMomentum = !allFinished && (gestureElapsed > Self.minGesturePhaseDuration)
 
                 if shouldTransitionToMomentum {
-                    outputs.append(.pixelScroll(
-                        pixelY: 0,
-                        pixelX: 0,
-                        scrollPhaseRaw: CGScrollPhase.ended.rawValue,
-                        momentumPhaseRaw: CGMomentumScrollPhase.none.rawValue,
-                        isDirectionInverted: anim.isDirectionInverted,
+                    outputs.append(.phasedPixel(
+                        dy: 0,
+                        dx: 0,
+                        phase: .gesture(.ended),
+                        isDirectionInverted: isInverted,
                         flagsRawValue: 0
                     ))
                     phaseLifecycle = .momentumActive
-                    outputs.append(.pixelScroll(
-                        pixelY: stepSignedY,
-                        pixelX: stepSignedX,
-                        scrollPhaseRaw: 0,
-                        momentumPhaseRaw: CGMomentumScrollPhase.begin.rawValue,
-                        isDirectionInverted: anim.isDirectionInverted,
-                        flagsRawValue: anim.flagsRawValue
+                    outputs.append(.phasedPixel(
+                        dy: stepSignedY,
+                        dx: stepSignedX,
+                        phase: .momentum(.begin),
+                        isDirectionInverted: isInverted,
+                        flagsRawValue: flags
                     ))
                 } else {
-                    outputs.append(.pixelScroll(
-                        pixelY: stepSignedY,
-                        pixelX: stepSignedX,
-                        scrollPhaseRaw: CGScrollPhase.changed.rawValue,
-                        momentumPhaseRaw: CGMomentumScrollPhase.none.rawValue,
-                        isDirectionInverted: anim.isDirectionInverted,
-                        flagsRawValue: anim.flagsRawValue
+                    outputs.append(.phasedPixel(
+                        dy: stepSignedY,
+                        dx: stepSignedX,
+                        phase: .gesture(.changed),
+                        isDirectionInverted: isInverted,
+                        flagsRawValue: flags
                     ))
                 }
 
             case .momentumActive:
-                outputs.append(.pixelScroll(
-                    pixelY: stepSignedY,
-                    pixelX: stepSignedX,
-                    scrollPhaseRaw: 0,
-                    momentumPhaseRaw: CGMomentumScrollPhase.continuous.rawValue,
-                    isDirectionInverted: anim.isDirectionInverted,
-                    flagsRawValue: anim.flagsRawValue
+                outputs.append(.phasedPixel(
+                    dy: stepSignedY,
+                    dx: stepSignedX,
+                    phase: .momentum(.continuing),
+                    isDirectionInverted: isInverted,
+                    flagsRawValue: flags
                 ))
+            }
+
+            if timestamp.isFinite {
+                lastEmittedMotionTimestamp = max(lastEmittedMotionTimestamp, timestamp)
+                nextAllowedMotionTimestamp = max(nextAllowedMotionTimestamp, timestamp + (0.5 / safeHz))
             }
         }
 
+        // 3. 当双轴全部完成，或无相位模式（smoothRegular）已提前交付全部整数预算时，复位至 `.idle`
         if allFinished {
             outputs.append(contentsOf: buildClosurePackets(
-                isInverted: anim.isDirectionInverted,
-                flagsRawValue: anim.flagsRawValue,
+                isInverted: isInverted,
                 emitTwoFingerTap: true
             ))
-            activeAnimation = nil
-            phaseLifecycle = .idle
-            subPixel.reset()
-            horizontalSubPixel.reset()
-        } else {
-            activeAnimation = anim
+            resetMotionAndPhaseToIdle()
+        } else if wirePhase == .idle
+            && phaseLifecycle == .continuousUnphased
+            && !verticalChannel.hasRemainingWork
+            && !horizontalChannel.hasRemainingWork
+        {
+            resetMotionAndPhaseToIdle()
         }
 
         return outputs
     }
 
     private static func advanceChannel(
-        _ channel: inout AxisAnimationChannel,
-        accumulator: inout SubPixelAccumulator,
+        _ channel: inout IndependentAxisChannel,
         at timestamp: Double
     ) -> (signedPixels: Int32, isFinished: Bool) {
-        guard channel.isActive else {
+        guard channel.hasRemainingWork else {
+            channel.freeSpin.reset()
             return (0, true)
         }
 
-        let rawElapsed = timestamp - channel.originTimestamp
-        let elapsed = rawElapsed.isFinite ? max(0.0, rawElapsed) : channel.curve.duration
-        let isFinished = (elapsed >= channel.curve.duration)
-        let sampledPosition = isFinished
-            ? Double(channel.targetTotalPixels)
-            : channel.curve.position(at: elapsed)
+        let rawElapsed = timestamp - channel.motion.originTimestamp
+        let elapsed = rawElapsed.isFinite ? max(0.0, rawElapsed) : channel.motion.curve.duration
+        let reachedHorizon = (elapsed >= channel.motion.curve.duration)
+        let sampledPosition = reachedHorizon
+            ? channel.motion.curve.totalDistance
+            : channel.motion.curve.position(at: elapsed)
 
-        // 严格单调不变量 1：即使外部传入逆序时间戳，曲线采样位置永不倒退，彻底杜绝重复计步超调
+        // 严格单调不变量 1：即使外部传入逆序时间戳，曲线采样位置永不倒退
         let desiredPosition = min(
-            Double(channel.targetTotalPixels),
-            max(channel.lastCurvePosition, sampledPosition)
+            channel.motion.curve.totalDistance,
+            max(channel.motion.lastCurvePosition, sampledPosition)
         )
-        let deltaFloat = max(0.0, desiredPosition - channel.lastCurvePosition)
-        channel.lastCurvePosition = desiredPosition
+        let curveDelta = max(0.0, desiredPosition - channel.motion.lastCurvePosition)
+        channel.motion.lastCurvePosition = desiredPosition
+
+        let totalFloatDelta = channel.motion.pendingEarnedFloat + curveDelta
+        channel.motion.pendingEarnedFloat = 0.0
 
         // 严格单调不变量 2：任一帧整数步长永不超出剩余目标像素预算
-        let remainingBudget = max(0, channel.targetTotalPixels - channel.emittedTotalPixels)
-        var stepUnsigned = accumulator.consume(deltaFloat)
-        if isFinished {
-            _ = accumulator.finishCycle()
+        let remainingBudget = max(0, channel.motion.targetTotalPixels - channel.motion.emittedTotalPixels)
+        var stepUnsigned = channel.accumulator.consume(totalFloatDelta)
+
+        if reachedHorizon {
+            _ = channel.accumulator.finishCycle()
             stepUnsigned = Int32(clamping: remainingBudget)
         } else {
             stepUnsigned = max(0, min(stepUnsigned, Int32(clamping: remainingBudget)))
         }
 
         if stepUnsigned > 0 {
-            channel.emittedTotalPixels += Int(stepUnsigned)
-        }
-        if isFinished {
-            channel.emittedTotalPixels = channel.targetTotalPixels
+            channel.motion.emittedTotalPixels += Int(stepUnsigned)
         }
 
-        let signedStep = Int32(channel.sign) * stepUnsigned
-        return (signedStep, isFinished)
+        if reachedHorizon {
+            channel.motion.emittedTotalPixels = channel.motion.targetTotalPixels
+            channel.motion.pendingEarnedFloat = 0.0
+            channel.accumulator.reset()
+            channel.freeSpin.reset()
+        } else if channel.motion.emittedTotalPixels >= channel.motion.targetTotalPixels {
+            // 全部整数像素已提前交付完毕（例如 1px 微步首帧 ceil 发完）：清零亚像素债务与飞轮斜坡，
+            // 首帧返回 isFinished = false 以正常发出 Began(1px)，下一帧由 guard !hasRemainingWork 返回 (0, true) 完整封口！
+            channel.motion.pendingEarnedFloat = 0.0
+            channel.accumulator.reset()
+            channel.freeSpin.reset()
+        }
+
+        let signedStep = Int32(channel.motion.sign) * stepUnsigned
+        return (signedStep, reachedHorizon)
     }
 
     // MARK: - 4. 急停与异常中断闭合
 
     public mutating func cancelAndSealActiveAnimation(emitTwoFingerTap: Bool = true) -> [SyntheticEventOutput] {
-        let isInverted = activeAnimation?.isDirectionInverted ?? true
-        let hadOpenPhase = (phaseLifecycle == .gestureActive || phaseLifecycle == .momentumActive)
-        let outputs = hadOpenPhase
-            ? buildClosurePackets(isInverted: isInverted, flagsRawValue: 0, emitTwoFingerTap: emitTwoFingerTap)
-            : []
-
-        activeAnimation = nil
-        phaseLifecycle = .idle
-        subPixel.reset()
-        horizontalSubPixel.reset()
-        tickAnalyzer.resetAll()
-        horizontalTickAnalyzer.resetAll()
+        let isInverted = activeIsDirectionInverted
+        let outputs = buildClosurePackets(isInverted: isInverted, emitTwoFingerTap: emitTwoFingerTap)
+        verticalChannel.brakeAndResetAll()
+        horizontalChannel.brakeAndResetAll()
+        resetMotionAndPhaseToIdle()
         return outputs
+    }
+
+    private mutating func sealWirePhaseOnly(emitTwoFingerTap: Bool) -> [SyntheticEventOutput] {
+        let outputs = buildClosurePackets(isInverted: activeIsDirectionInverted, emitTwoFingerTap: emitTwoFingerTap)
+        phaseLifecycle = .idle
+        needsHoverTailClosure = false
+        return outputs
+    }
+
+    private mutating func resetMotionAndPhaseToIdle() {
+        verticalChannel.motion = AxisMotionState()
+        horizontalChannel.motion = AxisMotionState()
+        verticalChannel.accumulator.reset()
+        horizontalChannel.accumulator.reset()
+        phaseLifecycle = .idle
+        needsHoverTailClosure = false
+        activeMode = nil
+        activeIntent = nil
+        activeFlagsRawValue = 0
     }
 
     private func buildClosurePackets(
         isInverted: Bool,
-        flagsRawValue: UInt64,
         emitTwoFingerTap: Bool
     ) -> [SyntheticEventOutput] {
-        _ = flagsRawValue
-        let hasOpenPhasedGesture = (phaseLifecycle == .gestureActive || phaseLifecycle == .momentumActive)
-        guard hasOpenPhasedGesture else {
-            return []
-        }
-
         var packets: [SyntheticEventOutput] = []
-        packets.reserveCapacity(emitTwoFingerTap ? 3 : 1)
 
         switch phaseLifecycle {
         case .gestureActive:
-            packets.append(.pixelScroll(
-                pixelY: 0,
-                pixelX: 0,
-                scrollPhaseRaw: CGScrollPhase.ended.rawValue,
-                momentumPhaseRaw: CGMomentumScrollPhase.none.rawValue,
+            packets.reserveCapacity(emitTwoFingerTap ? 3 : 1)
+            packets.append(.phasedPixel(
+                dy: 0,
+                dx: 0,
+                phase: .gesture(.ended),
                 isDirectionInverted: isInverted,
                 flagsRawValue: 0
             ))
-        case .momentumActive:
-            packets.append(.pixelScroll(
-                pixelY: 0,
-                pixelX: 0,
-                scrollPhaseRaw: 0,
-                momentumPhaseRaw: CGMomentumScrollPhase.end.rawValue,
-                isDirectionInverted: isInverted,
-                flagsRawValue: 0
-            ))
-        case .idle, .continuousUnphased, .gesturePendingBegan:
-            break
-        }
+            if emitTwoFingerTap {
+                packets.append(.phasedPixel(
+                    dy: 0,
+                    dx: 0,
+                    phase: .gesture(.mayBegin),
+                    isDirectionInverted: isInverted,
+                    flagsRawValue: 0
+                ))
+                packets.append(.phasedPixel(
+                    dy: 0,
+                    dx: 0,
+                    phase: .gesture(.cancelled),
+                    isDirectionInverted: isInverted,
+                    flagsRawValue: 0
+                ))
+            }
 
-        if emitTwoFingerTap {
-            // 双指轻触封口：mayBegin(128) -> cancelled(8)，掐断 Xcode/Catalyst 自发惯性并防浏览器悬停锁死
-            packets.append(.pixelScroll(
-                pixelY: 0,
-                pixelX: 0,
-                scrollPhaseRaw: CGScrollPhase.mayBegin.rawValue,
-                momentumPhaseRaw: CGMomentumScrollPhase.none.rawValue,
+        case .momentumActive:
+            packets.reserveCapacity(emitTwoFingerTap ? 3 : 1)
+            packets.append(.phasedPixel(
+                dy: 0,
+                dx: 0,
+                phase: .momentum(.end),
                 isDirectionInverted: isInverted,
                 flagsRawValue: 0
             ))
-            packets.append(.pixelScroll(
-                pixelY: 0,
-                pixelX: 0,
-                scrollPhaseRaw: CGScrollPhase.cancelled.rawValue,
-                momentumPhaseRaw: CGMomentumScrollPhase.none.rawValue,
-                isDirectionInverted: isInverted,
-                flagsRawValue: 0
-            ))
+            if emitTwoFingerTap {
+                packets.append(.phasedPixel(
+                    dy: 0,
+                    dx: 0,
+                    phase: .gesture(.mayBegin),
+                    isDirectionInverted: isInverted,
+                    flagsRawValue: 0
+                ))
+                packets.append(.phasedPixel(
+                    dy: 0,
+                    dx: 0,
+                    phase: .gesture(.cancelled),
+                    isDirectionInverted: isInverted,
+                    flagsRawValue: 0
+                ))
+            }
+
+        case .gesturePendingBegan:
+            // 尚未发出 .began 时绝不伪造孤立的 .ended；仅当刚用 MomentumEnd 截断前一段惯性时补一次双指轻触悬停恢复尾对
+            if needsHoverTailClosure && emitTwoFingerTap {
+                packets.reserveCapacity(2)
+                packets.append(.phasedPixel(
+                    dy: 0,
+                    dx: 0,
+                    phase: .gesture(.mayBegin),
+                    isDirectionInverted: isInverted,
+                    flagsRawValue: 0
+                ))
+                packets.append(.phasedPixel(
+                    dy: 0,
+                    dx: 0,
+                    phase: .gesture(.cancelled),
+                    isDirectionInverted: isInverted,
+                    flagsRawValue: 0
+                ))
+            }
+
+        case .idle, .continuousUnphased:
+            break
         }
 
         return packets
